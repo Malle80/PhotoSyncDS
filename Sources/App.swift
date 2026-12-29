@@ -77,7 +77,7 @@ struct Dashboard: View {
     @State private var disk: URL?
     @AppStorage("exportYear") private var exportYear = String(Calendar(identifier: .gregorian).component(.year, from: Date()))
     @State private var usingStation = false
-    @State private var editingStation = false
+    @State private var settingsWindow: SettingsWindow?
     @State private var badgeFolders = [ExportHistory.Entry]()
     @State private var badgeTask: Task<Void, Never>?
     @State private var revision = 0
@@ -133,9 +133,9 @@ struct Dashboard: View {
                 Text(badgeRoot?.path ?? "Bitte in den Einstellungen ein Ziel wählen")
                     .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 Spacer()
-                if station.enabled { Text("Auto-Sync aktiv").foregroundStyle(.teal) }
+                if station.prefersNAS && station.enabled { Text("Auto-Sync aktiv").foregroundStyle(.teal) }
             }
-            folderControls.disabled(running)
+
             Divider()
             HStack {
                 VStack(alignment:.leading) {
@@ -155,7 +155,9 @@ struct Dashboard: View {
                 ScrollView { Text(log).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }
                     .frame(height:90)
             }
-        }.padding(20).disabled(planning)
+            Text("© Malle 2026").font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }.padding(20).disabled(planning || settingsWindow != nil)
         .overlay {
             if planning && usingStation && station.enabled {
                 Button("Vorbereitung abbrechen") { stop = true }.padding().background(.regularMaterial)
@@ -163,19 +165,10 @@ struct Dashboard: View {
         }
         .task {
             await load()
+            restoreTarget()
             while !Task.isCancelled {
                 checkStation()
                 do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
-            }
-        }
-        .sheet(isPresented: $editingStation) {
-            StationEditor(config: station, albums: albums) { value, open in
-                if usingStation { folder = nil; usingStation = false; refreshBadges() }
-                station = value
-                disk = nil
-                UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: "station")
-                editingStation = false
-                if open { connect() } else { checkStation() }
             }
         }
         .sheet(isPresented: $preview, onDismiss: {
@@ -194,57 +187,65 @@ struct Dashboard: View {
             if usingStation {
                 Text("Ziel: \(station.share)/\(exportYear) · \(selected.count) Aufnahmen")
             }
-            Text("Bereits von dieser App exportierte Dateien werden bei neuen Bearbeitungen aktualisiert. Fehlt die bearbeitete Live-MOV, wird die Original-MOV verwendet. Standortdaten können enthalten sein.")
+            Text("Identische Dateien werden übersprungen. Bei Namenskonflikten wird die neue Datei nummeriert. Fehlt die bearbeitete Live-MOV, wird die Original-MOV verwendet. Standortdaten können enthalten sein.")
         }
     }
 
 
     private var settingsMenu: some View {
-        Menu {
-            Button("Synology konfigurieren …") { editingStation = true }
-            if station.address != nil {
-                Button(disk == nil ? "Synology verbinden" : "Synology als Ziel verwenden") {
-                    if let volume = station.mount() {
-                        disk = volume
-                        usingStation = true
-                        folder = volume
-                        refreshBadges()
-                    } else { connect() }
-                }
-                if station.enabled {
-                    Button("Jetzt synchronisieren") { checkStation(force: true) }
-                }
+        HStack {
+            Button(action: openSettings) {
+                Label("Einstellungen", systemImage: "gearshape")
+            }.keyboardShortcut(",", modifiers: .command)
+            if station.prefersNAS && station.address != nil {
+                if disk == nil { Button("Verbinden") { connect() } }
+                else if station.enabled { Button("Jetzt synchronisieren") { checkStation(force: true) } }
             }
-            Button("Zielordner wählen …") {
-                let panel = NSOpenPanel()
-                panel.canChooseDirectories = true
-                panel.canChooseFiles = false
-                panel.canCreateDirectories = true
-                if panel.runModal() == .OK {
-                    usingStation = false
-                    folder = panel.url
-                    refreshBadges()
-                }
-            }
-            yearPicker
-            Divider()
-            Picker("Umkreis", selection: $station.radius) {
-                ForEach([5, 10, 20, 30, 50, 100], id: \.self) { Text("\($0) km").tag($0) }
-            }.pickerStyle(.menu)
-            Toggle("Campingplätze und Hotels in Apple Karten suchen", isOn: $station.lodging)
-            Text(station.lodging ? "Genauere GPS-Position an Apple" : "Gerundete GPS-Position an Apple")
-        } label: {
-            Label("Einstellungen", systemImage: "gearshape")
-        }
-        .fixedSize()
-        .disabled(running)
-        .onChange(of: station.radius) { _, _ in saveSettings() }
-        .onChange(of: station.lodging) { _, _ in saveSettings() }
-        .onChange(of: exportYear) { _, _ in refreshBadges() }
+        }.disabled(running)
     }
 
-    private func saveSettings() {
-        UserDefaults.standard.set(try? JSONEncoder().encode(station), forKey: "station")
+    @MainActor private func restoreTarget() {
+        mode = FolderMode(rawValue: station.folderMode ?? "") ?? .flat
+        manualName = station.manualFolder ?? ""
+        if !station.prefersNAS {
+            disk = nil
+            usingStation = false
+            folder = nil
+            if let path = station.localPath, !path.isEmpty {
+                var directory: ObjCBool = false
+                if FileManager.default.fileExists(atPath: path, isDirectory: &directory), directory.boolValue {
+                    folder = URL(fileURLWithPath: path, isDirectory: true)
+                    status = "Lokaler Export bereit"
+                } else { status = "Lokaler Zielordner nicht verfügbar" }
+            }
+        }
+        refreshBadges()
+    }
+
+    @MainActor private func openSettings() {
+        guard settingsWindow == nil, !running, !planning else { return }
+        let controller = SettingsWindow()
+        let now = Calendar(identifier: .gregorian).component(.year, from: Date())
+        let choices = Set(years + [Int(exportYear) ?? now] + Array((now - 20)...(now + 1))).sorted(by: >)
+        settingsWindow = controller
+        controller.closed = { settingsWindow = nil }
+        let editor = ExportSettings(config: station, year: exportYear, mode: mode,
+            manualName: manualName, useNAS: station.prefersNAS, localPath: station.localPath ?? "",
+            albums: albums, years: choices) { [weak controller] value, year, open in
+                controller?.close()
+                guard let value = value else { return }
+                let reset = station.address != value.address || station.prefersNAS != value.prefersNAS
+                    || station.enabled != value.enabled || station.source != value.source
+                if reset { disk = nil; folder = nil; usingStation = false }
+                station = value
+                exportYear = year
+                UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: "station")
+                restoreTarget()
+                if value.prefersNAS {
+                    if open { connect() } else { checkStation() }
+                }
+            }
+        controller.show(editor)
     }
 
     @MainActor private func connect() {
@@ -258,17 +259,6 @@ struct Dashboard: View {
 
     private var badgeRoot: URL? {
         usingStation ? folder?.appendingPathComponent(exportYear, isDirectory: true) : folder
-    }
-
-    private var yearPicker: some View {
-        let now = Calendar(identifier: .gregorian).component(.year, from: Date())
-        let choices = Set(years + [Int(exportYear) ?? now] + Array((now - 20)...(now + 1))).sorted(by: >)
-        return Picker("Jahresordner", selection: $exportYear) {
-            ForEach(choices, id: \.self) { year in
-                Text(String(year)).tag(String(year))
-            }
-            Text("Ohne Datum").tag("Ohne Datum")
-        }.pickerStyle(.menu)
     }
 
     @MainActor private func refreshBadges() {
@@ -285,7 +275,7 @@ struct Dashboard: View {
     }
 
     @MainActor private func checkStation(force: Bool = false) {
-        guard !editingStation, !running, !planning, !preview, !confirm, groups.isEmpty,
+        guard station.prefersNAS, settingsWindow == nil, !running, !planning, !preview, !confirm, groups.isEmpty,
               station.address != nil else { return }
         guard let volume = station.mount() else {
             if disk != nil {
@@ -368,24 +358,6 @@ struct Dashboard: View {
             if stop { status = "Sync abgebrochen"; return }
             groups = plan
             await run()
-        }
-    }
-
-    private var folderControls: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Picker("Unterordner", selection: $mode) {
-                    ForEach(FolderMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.fixedSize()
-                if mode == .manual {
-                    TextField("Ordnername", text: $manualName).textFieldStyle(.roundedBorder)
-                }
-                Spacer()
-            }
-            if mode == .manual && !manualName.isEmpty && !ExportGroup.validName(manualName) {
-                Text("Bitte einen gültigen einzelnen Ordnernamen ohne Pfad eingeben.")
-                    .font(.caption).foregroundStyle(.red)
-            }
         }
     }
 
@@ -820,6 +792,11 @@ private struct FolderPreview: View {
 }
 
 private struct Station: Codable {
+    var useNAS: Bool?
+    var localPath: String?
+    var folderMode: String?
+    var manualFolder: String?
+    var prefersNAS: Bool { useNAS ?? (address != nil) }
     var host = ""
     var share = ""
     var user = ""
@@ -868,23 +845,110 @@ private struct Station: Codable {
 
 }
 
-private struct StationEditor: View {
+@MainActor
+private final class SettingsWindow: NSObject, NSWindowDelegate {
+    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 590, height: 610),
+        styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+    var closed: (() -> Void)?
+
+    func show(_ editor: ExportSettings) {
+        window.title = "PhotoSync DS – Einstellungen"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.contentView = NSHostingView(rootView: editor)
+        window.contentMinSize = NSSize(width: 520, height: 430)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func close() { window.close() }
+
+    func windowWillClose(_ notification: Notification) {
+        closed?()
+        closed = nil
+    }
+}
+
+private struct ExportSettings: View {
     @State var config: Station
+    @State var year: String
+    @State var mode: FolderMode
+    @State var manualName: String
+    @State var useNAS: Bool
+    @State var localPath: String
     let albums: [PHAssetCollection]
-    let save: (Station, Bool) -> Void
-    @Environment(\.dismiss) private var dismiss
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Synology · SMB").font(.title2.bold())
-            Form {
+    let years: [Int]
+    let finish: (Station?, String, Bool) -> Void
+
+    private var ready: Bool {
+        if mode == .manual && !ExportGroup.validName(manualName) { return false }
+        if useNAS { return config.address != nil && (!config.enabled || !config.source.isEmpty) }
+        return !localPath.isEmpty
+    }
+
+    private func commit(connect: Bool) {
+        var value = config
+        value.useNAS = useNAS
+        value.localPath = localPath
+        value.folderMode = mode.rawValue
+        value.manualFolder = manualName
+        finish(value, year, connect)
+    }
+
+    private var destination: some View {
+        Section("Exportziel") {
+            Picker("Exportieren nach", selection: $useNAS) {
+                Text("Lokal").tag(false)
+                Text("Synology").tag(true)
+            }.pickerStyle(.segmented)
+            if useNAS {
                 TextField("IP-Adresse oder Hostname", text: $config.host)
                 TextField("Freigabe", text: $config.share, prompt: Text("photo"))
                 TextField("Benutzername", text: $config.user)
-                Text("Den Jahresordner für manuelle Exporte wählst du in den Einstellungen.").font(.caption)
+                Picker("Jahresordner", selection: $year) {
+                    ForEach(years, id: \.self) { value in Text(String(value)).tag(String(value)) }
+                    Text("Ohne Datum").tag("Ohne Datum")
+                }
+                Text("Das Kennwort gibst du beim Verbinden im macOS-Dialog ein.").font(.caption)
+            } else {
+                Button("Zielordner wählen …") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    panel.canCreateDirectories = true
+                    if panel.runModal() == .OK, let url = panel.url { localPath = url.path }
+                }
+                Text(localPath.isEmpty ? "Noch kein Ordner gewählt" : localPath)
+                    .font(.caption).textSelection(.enabled)
+                Text("Solange „Lokal“ gewählt ist, pausiert der Synology-Auto-Sync.").font(.caption)
             }
-            Text("„Verbinden“ öffnet die macOS-Anmeldung. Dort das Kennwort eingeben und bei Bedarf im Schlüsselbund sichern.").foregroundStyle(.secondary)
-            Divider()
-            Toggle("Beim Einbinden der Freigabe automatisch sichern", isOn: $config.enabled)
+        }
+    }
+
+    @ViewBuilder private var organization: some View {
+        Section("Manueller Export") {
+            Picker("Unterordner", selection: $mode) {
+                ForEach(FolderMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            if mode == .manual {
+                TextField("Ordnername", text: $manualName)
+                if !ExportGroup.validName(manualName) {
+                    Text("Bitte einen einzelnen gültigen Ordnernamen eingeben.").foregroundStyle(.red)
+                }
+            }
+        }
+        Section("Automatische Namensvergabe") {
+            Picker("Umkreis", selection: $config.radius) {
+                ForEach([5,10,20,30,50,100], id: \.self) { Text("\($0) km").tag($0) }
+            }
+            Toggle("Campingplätze und Hotels in Apple Karten suchen", isOn: $config.lodging)
+            Text(config.lodging ? "Genauere GPS-Position je Gruppe an Apple." : "Gerundete GPS-Position je Gruppe an Apple.").font(.caption)
+        }
+    }
+
+    private var automaticSync: some View {
+        Section("Synology · Auto-Sync") {
+            Toggle("Beim Verbinden automatisch sichern", isOn: $config.enabled)
             if config.enabled {
                 Picker("Quelle", selection: $config.source) {
                     Text("Bitte auswählen").tag("")
@@ -893,22 +957,29 @@ private struct StationEditor: View {
                         Text(album.localizedTitle ?? "Album").tag(album.localIdentifier)
                     }
                 }
-                Text("Beim Start oder Verbinden automatisch nach Aufnahmejahr sichern. Alle Aufnahmen der Quelle, unabhängig von Markierung und Datumsfilter. Keine Löschungen.").font(.caption)
-                Toggle("Automatische Namensvergabe über Apple Karten", isOn: $config.regions)
-                if config.regions {
-                    Text("Umkreis und Unterkunftssuche gelten auch für Auto-Sync. Du findest sie unter Einstellungen.").font(.caption)
-                }
+                Toggle("Unterordner automatisch nach Ort benennen", isOn: $config.regions)
+                Text("Alle Aufnahmen der Quelle nach Aufnahmejahr sichern, unabhängig von Auswahl und Filter.").font(.caption)
             }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                destination
+                organization
+                if useNAS { automaticSync }
+            }.formStyle(.grouped)
+            Divider()
             HStack {
-                Button("Abbrechen") { dismiss() }
+                Button("Abbrechen") { finish(nil, year, false) }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Group {
-                    Button("Speichern") { save(config, false); dismiss() }
-                    Button("Speichern und verbinden") { save(config, true); dismiss() }
-                        .buttonStyle(.borderedProminent)
-                }.disabled(config.address == nil || (config.enabled && config.source.isEmpty))
-            }
-        }.padding(24).frame(width: 560)
+                Button("Speichern") { commit(connect: false) }.disabled(!ready).keyboardShortcut(.defaultAction)
+                if useNAS {
+                    Button("Speichern und verbinden") { commit(connect: true) }.disabled(!ready)
+                }
+            }.padding()
+        }.frame(minWidth: 520, minHeight: 430)
     }
 }
 

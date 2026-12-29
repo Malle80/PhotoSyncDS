@@ -2,8 +2,14 @@
 
 1. ZIP entpacken und PhotoSyncDS.xcodeproj in Xcode 15 oder neuer öffnen.
 2. Schema PhotoSyncDS und „My Mac“ auswählen. Mit ⌘R starten. Für den lokalen Build ist „Sign to Run Locally“ vorgesehen. Alternativ im entpackten Ordner im Terminal bash Build.command ausführen.
-3. Fotozugriff erlauben. PhotoKit verlangt zum Lesen der Mediathek die Berechtigungsstufe Lesen und Schreiben. Die App ruft keine Änderungsfunktionen der Mediathek auf. iCloud-Inhalte können von Apple nachgeladen werden. Die App hat keine eigene Serveranbindung.
-4. DS im Finder verbinden (⌘K), einen leeren Testordner wählen. Album auswählen, einzelne Aufnahmen mit ⌘-Klick oder „Alle auswählen“ markieren, exportieren. Nach Änderungen am iPhone die Synchronisierung abwarten und vor der Auswahl „Aktualisieren“ drücken.
+3. Fotozugriff erlauben. PhotoKit verlangt zum Lesen der Mediathek die Berechtigungsstufe Lesen und Schreiben. Die App ruft keine Änderungsfunktionen der Mediathek auf. iCloud-Inhalte können von Apple nachgeladen werden. Für automatische Ortsnamen sendet die App eine gerundete Position pro Gruppe an Apple. Die optionale Unterkunftssuche nutzt eine genauere Position.
+4. Über das Zahnrad oder ⌘, die Einstellungen öffnen und ein Exportziel wählen. Für lokale Tests einen leeren Ordner auswählen. Für die Synology die SMB-Freigabe, den Benutzer und den Jahresordner einstellen. Die Anmeldung erfolgt über macOS. Album auswählen, einzelne Aufnahmen mit ⌘-Klick oder „Alle auswählen“ markieren, exportieren. Nach Änderungen am iPhone die Synchronisierung abwarten und vor der Auswahl „Aktualisieren“ drücken.
+
+## Einstellungen
+
+„Lokal“ pausiert den automatischen Synology-Export. Bei „Synology“ kann die App beim Start oder Einbinden der Freigabe die gesamte konfigurierte Quelle nach Aufnahmejahr sichern. Dieser Vorgang ist unabhängig von der manuellen Markierung und dem Datumsfilter. Die App muss laufen.
+
+Für den manuellen Export stehen „Keine“, „Automatische Namensvergabe“ und „Manuell“ zur Auswahl. Die automatische Zuordnung berücksichtigt den Umkreis und benachbarte Aufnahmezeiten. Die Ordnervorschau lässt sich vor dem Export bearbeiten.
 
 ## Erster Test vor einem großen Export
 
@@ -18,7 +24,9 @@ Aktuelle HEIC-Daten werden direkt kopiert. Andere Bilder werden über ImageIO al
 
 Für Live Photos hat fullSizePairedVideo Vorrang vor pairedVideo. Wenn nur die Original-MOV vorliegt, kann sie vom bearbeiteten Foto abweichen. Effekte werden nicht nachgebaut. Erkannt werden Paare anhand der verfügbaren Ressourcen oder des Live-Merkmals. Ohne beides wird nur das Bild exportiert. Eigene Videos werden als MOV neu ausgegeben. Ein abgebrochener Export stoppt nach der laufenden Aufnahme.
 
-Der lokale Index unter ~/Library/Application Support/PhotoSyncDS/Index vergleicht Zielpfad, Fotokennung, Änderungsdatum und Datei-Prüfsummen. Das Lesen großer MOVs über WLAN kostet Zeit. Fremde Dateien werden nicht absichtlich ersetzt. Namenskonflikte erhalten Nummern. Bei verlorenem Index oder geändertem Freigabepfad können Kopien entstehen. Nicht parallel in denselben Ordner exportieren. Während der Übertragung entstehen temporäre versteckte Ordner .PhotoSync-… im Ziel. Bei Verbindungsabbruch diese auf Sicherungskopien prüfen. Es gibt keine Löschsynchronisation.
+Der lokale Index unter ~/Library/Application Support/PhotoSyncDS/Index vergleicht Zielpfad, Fotokennung, Änderungsdatum und Datei-Prüfsummen. Das Lesen großer MOVs über WLAN kostet Zeit. Gleichnamige und nummerierte Ausgaben im Zielordner werden anhand der Dateiinhalte verglichen. Identische Dateien bleiben unverändert. Bei anderen Inhalten entstehen neue Versionen mit _1, _2 usw. Ein Live Photo erhält für beide Dateien dieselbe Nummer. Bei einer erneuten Kodierung können auch visuell gleiche Bilder unterschiedliche Bytes haben. Der grüne Haken prüft Index, Änderungsdatum und Dateivorhandensein. Die Inhaltsprüfung erfolgt beim Export.
+
+Für die aktuelle Aufnahme wird temporärer Speicherplatz auf dem Mac benötigt. Die App legt Zieldateien exklusiv neu an. Bei Stromausfall oder Verbindungsabbruch können unvollständige Dateien zurückbleiben. Es gibt keine Löschsynchronisation.
 
 ## Aufbau
 

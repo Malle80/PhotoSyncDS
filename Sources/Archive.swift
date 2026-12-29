@@ -1,4 +1,5 @@
 import Photos
+import Darwin
 import CryptoKit
 
 struct Record: Codable {
@@ -11,6 +12,22 @@ actor Archive {
     let folder: URL
     let fm = FileManager.default
     private let indexRoot: String
+    private var numbered: [String: Set<Int>]?
+
+    private func existingNumbers(_ name: String) -> [Int] {
+        if numbered == nil {
+            var found = [String: Set<Int>]()
+            for url in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
+                guard ["HEIC", "MOV"].contains(url.pathExtension.uppercased()) else { continue }
+                let stem = url.deletingPathExtension().lastPathComponent
+                guard let separator = stem.lastIndex(of: "_"),
+                      let n = Int(stem[stem.index(after: separator)...]), n > 0 else { continue }
+                found[String(stem[..<separator]), default: []].insert(n)
+            }
+            numbered = found
+        }
+        return numbered?[name]?.sorted() ?? []
+    }
     init(_ folder: URL) {
         self.folder = folder
         self.indexRoot = ExportHistory.identity(folder)
@@ -29,7 +46,7 @@ actor Archive {
         return Data(hash.finalize()).base64EncodedString()
     }
 
-    // Only touch files just installed or already verified against our index.
+    // Only set timestamps on files created by this export.
     private func applyDates(_ files: [URL], captured: Date?, edited: Date?) -> String {
         guard let captured = captured else { return " · Aufnahmedatum fehlt" }
         let modified = edited ?? captured
@@ -97,31 +114,32 @@ actor Archive {
             try data.write(to: index, options: .withoutOverwriting)
         }
         let old = try fm.fileExists(atPath:index.path) ? JSONDecoder().decode(Record.self, from: Data(contentsOf:index)) : nil
-        var stem = old?.stem ?? name
-        func target(_ ext: String) -> URL { folder.appendingPathComponent(stem + "." + ext) }
-        var number = 1
-        while old == nil && ["MOV","HEIC"].contains(where: { fm.fileExists(atPath:target($0).path) }) {
-            number += 1
-            stem = name + "_\(number)"
+        func target(_ stem: String, _ ext: String) -> URL {
+            folder.appendingPathComponent(stem + "." + ext)
         }
-        guard (stem as NSString).lastPathComponent == stem else { throw Problem("Ungültiger Name") }
-        if let old = old, Set(old.hashes.keys) != Set(extensions) { throw Problem("Dateityp geändert. Bitte neuen Zielordner verwenden.") }
-        var known = [String:String]()
-        for ext in extensions where fm.fileExists(atPath:target(ext).path) {
-            let hash = try digest(target(ext))
-            guard old?.hashes[ext] == hash else { throw Problem("Zieldatei wurde extern geändert. Übersprungen.") }
-            known[ext] = hash
+        func matches(_ stem: String, _ expected: [String:String]) throws -> Bool {
+            guard Set(expected.keys) == Set(extensions), !stem.isEmpty,
+                  (stem as NSString).lastPathComponent == stem else { return false }
+            for ext in extensions {
+                let url = target(stem, ext)
+                guard fm.fileExists(atPath: url.path) else { return false }
+                let info = try fm.attributesOfItem(atPath: url.path)
+                guard info[.type] as? FileAttributeType == .typeRegular,
+                      (info[.size] as? NSNumber)?.int64Value != 0,
+                      try digest(url) == expected[ext] else { return false }
+            }
+            return true
         }
-        if known.count == extensions.count && asset.modificationDate != nil && old?.modified == asset.modificationDate {
-            let warning = applyDates(extensions.map(target), captured: asset.creationDate, edited: edited)
-            return ("Geprüft · " + stem + warning, !warning.isEmpty)
+        if let old = old, asset.modificationDate != nil, old.modified == asset.modificationDate,
+           try matches(old.stem, old.hashes) {
+            return ("Identisch · " + old.stem, false)
         }
-        let stage = folder.appendingPathComponent(".PhotoSync-" + UUID().uuidString)
-        try fm.createDirectory(at:stage, withIntermediateDirectories:false)
-        var keep = false
-        defer { if !keep { try? fm.removeItem(at:stage) } }
+
+        // Encode locally. Existing destination files are never opened for writing.
+        let stage = fm.temporaryDirectory.appendingPathComponent("PhotoSync-" + UUID().uuidString)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: stage) }
         func temp(_ ext:String) -> URL { stage.appendingPathComponent("new." + ext) }
-        func backup(_ ext:String) -> URL { stage.appendingPathComponent("old." + ext) }
         if video { try await Media.movie(asset, to:temp("MOV")) }
         else {
             try autoreleasepool { try Media.image(asset, to:temp("HEIC")) }
@@ -132,32 +150,76 @@ actor Archive {
         }
         var hashes = [String:String]()
         for ext in extensions { hashes[ext] = try digest(temp(ext)) }
-        var moved = [String](), installed = [String]()
-        do {
-            for ext in extensions {
-                if let expected = known[ext] {
-                    guard try digest(target(ext)) == expected else { throw Problem("Datei während Export geändert") }
-                    try fm.moveItem(at:target(ext), to:backup(ext))
-                    moved.append(ext)
-                }
-                try fm.moveItem(at:temp(ext), to:target(ext))
-                installed.append(ext)
-            }
-            let record = Record(stem:stem, modified:asset.modificationDate, hashes:hashes)
-            try JSONEncoder().encode(record).write(to:index, options:.atomic)
-        } catch {
-            let cause = error
-            do {
-                for ext in installed { try fm.moveItem(at:target(ext), to:temp(ext)) }
-                for ext in moved { try fm.moveItem(at:backup(ext), to:target(ext)) }
-            } catch {
-                keep = true
-                throw Problem("Wiederherstellung prüfen unter " + stage.path)
-            }
-            throw cause
+        func remember(_ stem: String) throws {
+            let record = Record(stem: stem, modified: asset.modificationDate, hashes: hashes)
+            try JSONEncoder().encode(record).write(to: index, options: .atomic)
         }
-        let note = paired ? (live?.type == .pairedVideo ? " · Original-MOV" : " · bearbeitete MOV") : ""
-        let warning = applyDates(extensions.map(target), captured: asset.creationDate, edited: edited)
-        return ("Gesichert · " + stem + note + warning, !warning.isEmpty)
+        // Check the previous export first, including numbered versions.
+        if let old = old, try matches(old.stem, hashes) {
+            try remember(old.stem)
+            return ("Identisch · " + old.stem, false)
+        }
+        // A missing lower suffix must not hide an identical higher version.
+        for n in existingNumbers(name) {
+            let previous = name + "_" + String(n)
+            if try matches(previous, hashes) {
+                try remember(previous)
+                return ("Identisch · " + previous, false)
+            }
+        }
+        var number = 0
+        while true {
+            let stem = number == 0 ? name : name + "_\(number)"
+            let occupied = ["HEIC", "MOV"].contains { ext in
+                let path = target(stem, ext).path
+                return fm.fileExists(atPath: path) || (try? fm.destinationOfSymbolicLink(atPath: path)) != nil
+            }
+            if occupied {
+                if try matches(stem, hashes) {
+                    try remember(stem)
+                    return ("Identisch · " + stem, false)
+                }
+                number += 1
+                continue
+            }
+            var created = [(url: URL, handle: FileHandle)]()
+            do {
+                // Reserve all members of a Live Photo before copying either one.
+                for ext in extensions {
+                    let url = target(stem, ext)
+                    let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o666))
+                    guard fd >= 0 else {
+                        let code = errno
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+                    }
+                    created.append((url, FileHandle(fileDescriptor: fd, closeOnDealloc: true)))
+                }
+                for (ext, file) in zip(extensions, created) {
+                    let source = try FileHandle(forReadingFrom: temp(ext))
+                    defer { try? source.close() }
+                    while let block = try source.read(upToCount: 1048576), !block.isEmpty {
+                        try file.handle.write(contentsOf: block)
+                    }
+                    try file.handle.synchronize()
+                }
+                for file in created { try file.handle.close() }
+            } catch {
+                let failure = error as NSError
+                for file in created {
+                    try? file.handle.close()
+                    try fm.removeItem(at: file.url)
+                }
+                if failure.domain == NSPOSIXErrorDomain && failure.code == Int(EEXIST) {
+                    number += 1
+                    continue
+                }
+                throw error
+            }
+            if number > 0 { numbered?[name, default: []].insert(number) }
+            let warning = applyDates(created.map { $0.url }, captured: asset.creationDate, edited: edited)
+            try remember(stem)
+            let note = paired ? (live?.type == .pairedVideo ? " · Original-MOV" : " · bearbeitete MOV") : ""
+            return ("Gesichert · " + stem + note + warning, !warning.isEmpty)
+        }
     }
 }
