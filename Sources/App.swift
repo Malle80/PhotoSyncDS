@@ -452,7 +452,7 @@ private struct FolderPreview: View {
         let pending = entries.filter { $0.namingPoint != nil }
         guard !busy, !pending.isEmpty else { return }
         busy = true
-        error = ""
+        lookupMessage = ""
         lookup = Task { @MainActor in
             defer { if !Task.isCancelled { busy = false; progress = "" } }
             var cache = [String: String]()
@@ -495,12 +495,12 @@ private struct FolderPreview: View {
                 } catch {
                     if Task.isCancelled { return }
                     failures += 1
-                    error = "Ortsabfrage fehlgeschlagen (\(failures)). Bisherige Namen bleiben erhalten."
+                    lookupMessage = "Ortsabfrage fehlgeschlagen (\(failures)). Bisherige Namen bleiben erhalten."
                 }
             }
         }
     }
-    @State private var error = ""
+    @State private var lookupMessage = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -519,7 +519,7 @@ private struct FolderPreview: View {
                     }
                 }.padding(.vertical, 4)
             }.disabled(busy)
-            if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+            if !lookupMessage.isEmpty { Text(lookupMessage).foregroundStyle(.orange) }
             HStack {
                 if busy {
                     ProgressView().controlSize(.small)
