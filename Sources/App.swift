@@ -2,6 +2,8 @@ import SwiftUI
 import Photos
 import AppKit
 import CoreLocation
+import MapKit
+import CryptoKit
 
 @main
 struct PhotoSyncApp: App {
@@ -72,6 +74,14 @@ struct Dashboard: View {
     @State private var album = ""
     @State private var assets = [PHAsset]()
     @State private var selected = Set<String>()
+    @State private var station = Station.read()
+    @State private var disk: URL?
+    @State private var usingStation = false
+    @State private var editingStation = false
+    @State private var badgeFolders = [ExportHistory.Entry]()
+    @State private var badgeTask: Task<Void, Never>?
+    @State private var revision = 0
+    @State private var lodging = false
     @State private var folder: URL?
     @State private var status = "Bitte Fotomediathek freigeben"
     @State private var log = ""
@@ -110,6 +120,7 @@ struct Dashboard: View {
                 .onChange(of: filter) { _, _ in applyFilter() }
             List(assets,id: \.localIdentifier,selection:$selected) { asset in
                 HStack(spacing:12) {
+                    ExportBadge(asset: asset, folders: badgeFolders, revision: revision)
                     Thumbnail(asset:asset).id(asset.localIdentifier)
                     Text(PHAssetResource.assetResources(for:asset).first?.originalFilename ?? "Aufnahme")
                     Spacer()
@@ -118,13 +129,14 @@ struct Dashboard: View {
                         .frame(width:90,alignment:.trailing)
                 }.padding(.vertical,2).tag(asset.localIdentifier)
             }.disabled(running).listStyle(.inset).clipShape(RoundedRectangle(cornerRadius:10))
+            stationBar
             HStack {
                 Button("Zielordner wählen …") {
                     let panel = NSOpenPanel()
                     panel.canChooseDirectories = true
                     panel.canChooseFiles = false
                     panel.canCreateDirectories = true
-                    if panel.runModal() == .OK { folder = panel.url }
+                    if panel.runModal() == .OK { usingStation = false; folder = panel.url; refreshBadges() }
                 }.disabled(running)
                 Text(folder?.path ?? "Im Finder verbundene DiskStation oder lokalen Ordner wählen")
                     .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
@@ -149,12 +161,34 @@ struct Dashboard: View {
                 ScrollView { Text(log).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }
                     .frame(height:90)
             }
-        }.padding(20).disabled(planning).task { await load() }
+        }.padding(20).disabled(planning)
+        .overlay {
+            if planning && usingStation && station.enabled {
+                Button("Vorbereitung abbrechen") { stop = true }.padding().background(.regularMaterial)
+            }
+        }
+        .task {
+            await load()
+            while !Task.isCancelled {
+                checkStation()
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            }
+        }
+        .sheet(isPresented: $editingStation) {
+            StationEditor(config: station, albums: albums) { value, open in
+                if usingStation { folder = nil; usingStation = false; refreshBadges() }
+                station = value
+                disk = nil
+                UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: "station")
+                editingStation = false
+                if open { connect() } else { checkStation() }
+            }
+        }
         .sheet(isPresented: $preview, onDismiss: {
             if accepted { confirm = true } else { groups = [] }
             accepted = false
         }) {
-            FolderPreview(groups: $groups) {
+            FolderPreview(groups: $groups, lodging: lodging) {
                 accepted = true
                 preview = false
             }
@@ -164,6 +198,136 @@ struct Dashboard: View {
             Button("Export starten") { Task { await run() } }
         } message: {
             Text("Bereits von dieser App exportierte Dateien werden bei neuen Bearbeitungen aktualisiert. Fehlt die bearbeitete Live-MOV, wird die Original-MOV verwendet. Standortdaten können enthalten sein.")
+        }
+    }
+
+
+    private var stationBar: some View {
+        HStack {
+            Button("Synology …") { editingStation = true }
+            if station.address != nil {
+                Button("Verbinden") { connect() }
+                if station.enabled {
+                    Button("Jetzt synchronisieren") { checkStation(force: true) }
+                }
+                Text(disk == nil ? "Freigabe getrennt" : "SMB verbunden")
+                    .foregroundStyle(.secondary)
+                if station.enabled { Text("Auto-Sync aktiv").foregroundStyle(.teal) }
+            }
+        }.disabled(running)
+    }
+
+    @MainActor private func connect() {
+        guard let address = station.address else { return }
+        if station.mount() != nil {
+            checkStation(force: true)
+        } else if !NSWorkspace.shared.open(address) {
+            status = "SMB-Adresse konnte nicht geöffnet werden"
+        }
+    }
+
+    @MainActor private func refreshBadges() {
+        badgeTask?.cancel()
+        badgeFolders = []
+        revision += 1
+        guard let root = folder else { return }
+        badgeTask = Task { @MainActor in
+            let paths = await Task.detached(priority: .utility) { ExportHistory.catalog(root) }.value
+            guard !Task.isCancelled, folder == root else { return }
+            badgeFolders = paths
+            revision += 1
+        }
+    }
+
+    @MainActor private func checkStation(force: Bool = false) {
+        guard !editingStation, !running, !planning, !preview, !confirm, groups.isEmpty,
+              station.address != nil else { return }
+        guard let volume = station.mount() else {
+            if disk != nil {
+                if usingStation { folder = nil; usingStation = false; refreshBadges() }
+                disk = nil
+                status = "Synology getrennt"
+            } else if force { status = "Bitte zuerst die Synology verbinden." }
+            return
+        }
+        guard force || disk != volume else { return }
+        disk = volume
+        do {
+            folder = try station.target(volume)
+            usingStation = true
+            refreshBadges()
+        } catch {
+            status = "Synology-Ziel nicht verfügbar · " + error.localizedDescription
+            return
+        }
+        guard station.enabled, authorized else { status = "Synology verbunden"; return }
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d",
+            PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        let result: PHFetchResult<PHAsset>
+        if station.source == "*" {
+            result = PHAsset.fetchAssets(with: options)
+        } else {
+            guard !station.source.isEmpty,
+                  let source = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [station.source], options: nil).firstObject
+            else { status = "Sync-Album nicht verfügbar. Bitte Synology-Einstellungen prüfen."; return }
+            result = PHAsset.fetchAssets(in: source, options: options)
+        }
+        let batch = result.objects(at: IndexSet(integersIn: 0..<result.count))
+        guard !batch.isEmpty else { status = "Sync-Quelle ist leer"; return }
+        let config = station
+        stop = false
+        planning = true
+        status = "Synchronisierung wird vorbereitet …"
+        Task { @MainActor in
+            var plan = await Task.detached(priority: .userInitiated) {
+                config.regions ? ExportGroup.planRegions(batch, radius: config.radius, precise: config.lodging)
+                    : [ExportGroup(name: "", items: batch)]
+            }.value
+            if config.regions {
+                var names = Set<String>()
+                var tried = false
+                for i in plan.indices {
+                    if stop { planning = false; status = "Sync abgebrochen"; return }
+                    guard config.mount()?.path == volume.path else {
+                        planning = false
+                        status = "Synology getrennt"
+                        disk = nil
+                        folder = nil
+                        usingStation = false
+                        refreshBadges()
+                        return
+                    }
+                    status = "Ordner \(i + 1) von \(plan.count) bestimmen …"
+                    let firstID = plan[i].items.first?.localIdentifier ?? ""
+                    let raw = [config.host.lowercased(), config.share, config.subfolder, config.source,
+                               String(config.radius), String(config.lodging), firstID].joined(separator: "|")
+                    let key = "region." + SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
+                    plan[i].stationKey = key
+                    if let known = UserDefaults.standard.string(forKey: key), ExportGroup.validName(known) {
+                        plan[i].name = known
+                    } else if let point = plan[i].namingPoint {
+                        if tried { try? await Task.sleep(nanoseconds: 1_500_000_000) }
+                        tried = true
+                        if let city = try? await PlaceNames.label(point, lodging: config.lodging) {
+                            let name = plan[i].datePrefix + city
+                            if ExportGroup.validName(name) { plan[i].name = name }
+                        }
+                    }
+                    let base = plan[i].name
+                    var suffix = 2
+                    while names.contains(plan[i].name.lowercased()) {
+                        plan[i].name = base + " (\(suffix))"
+                        suffix += 1
+                    }
+                    names.insert(plan[i].name.lowercased())
+                }
+            }
+            planning = false
+            if stop { status = "Sync abgebrochen"; return }
+            groups = plan
+            await run()
         }
     }
 
@@ -183,7 +347,8 @@ struct Dashboard: View {
                 Spacer()
             }
             if mode == .region {
-                Text("Für die Ortsnamen wird je Gruppe eine gerundete GPS-Position an Apple gesendet.")
+                Toggle("Campingplätze und Hotels suchen (genauere GPS-Position an Apple)", isOn: $lodging)
+                Text(lodging ? "Vorschläge aus Apple Karten bitte prüfen." : "Eine gerundete GPS-Position je Gruppe an Apple.")
                     .font(.caption).foregroundStyle(.secondary)
             } else if mode == .manual && !manualName.isEmpty && !ExportGroup.validName(manualName) {
                 Text("Bitte einen gültigen einzelnen Ordnernamen ohne Pfad eingeben.")
@@ -225,6 +390,7 @@ struct Dashboard: View {
         albums = result.objects(at:IndexSet(integersIn:0..<result.count))
         if !albums.contains(where: { $0.localIdentifier == album }) { album = "" }
         reload()
+        refreshBadges()
     }
 
     func reload() {
@@ -282,13 +448,16 @@ struct Dashboard: View {
         case .region:
             break
         }
+        stop = false
         let km = radius
+        let precise = lodging
         planning = true
         status = "Export wird vorbereitet …"
         Task {
             let plan = await Task.detached(priority: .userInitiated) {
-                ExportGroup.planRegions(batch, radius: km)
+                ExportGroup.planRegions(batch, radius: km, precise: precise)
             }.value
+            if stop { planning = false; status = "Abgebrochen"; return }
             groups = plan
             planning = false
             status = "Auswahl bereit"
@@ -299,16 +468,18 @@ struct Dashboard: View {
     @MainActor func run() async {
         guard let folder = folder, !running else { return }
         running = true; stop = false; done = 0; log = ""
-        defer { running = false }
+        defer { running = false; refreshBadges() }
         let plan = groups
         groups = []
         total = plan.reduce(0) { $0 + $1.items.count }
         var errors = 0
         for group in plan {
+            if usingStation && (disk == nil || station.mount() != disk) { status = "Synology getrennt"; return }
             if stop { break }
             let archive: Archive
             do {
                 archive = Archive(try group.destination(in: folder))
+                if let key = group.stationKey { UserDefaults.standard.set(group.name, forKey: key) }
             } catch {
                 errors += group.items.count
                 done += group.items.count
@@ -317,6 +488,10 @@ struct Dashboard: View {
             }
             for item in group.items {
                 if stop { break }
+                if usingStation && station.mount() != disk {
+                    status = "Synology getrennt · Export angehalten"
+                    return
+                }
                 status = "Exportiere \(done+1) von \(total)"
                 do {
                     let message = try await archive.save(item)
@@ -344,12 +519,13 @@ private struct ExportGroup: Identifiable {
     let id = UUID()
     var name: String
     var items: [PHAsset] = []
+    var stationKey: String?
     var inferredCount = 0
     var anchor: CLLocation?
     var namingPoint: CLLocation?
 
     // Sample across the whole group to find a representative location.
-    func representativeLocation() -> CLLocation? {
+    func representativeLocation(precise: Bool) -> CLLocation? {
         let points = items.compactMap { $0.location }.filter {
             CLLocationCoordinate2DIsValid($0.coordinate) && $0.horizontalAccuracy >= 0
         }
@@ -362,6 +538,7 @@ private struct ExportGroup: Identifiable {
             let nearby = sample.filter { candidate.distance(from: $0) <= 5000 }.count
             if nearby > highest { highest = nearby; best = candidate }
         }
+        if precise { return CLLocation(latitude: best.coordinate.latitude, longitude: best.coordinate.longitude) }
         let c = best.coordinate
         return CLLocation(latitude: (c.latitude * 100).rounded() / 100,
                           longitude: (c.longitude * 100).rounded() / 100)
@@ -375,6 +552,15 @@ private struct ExportGroup: Identifiable {
         name.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)) == nil
     }
 
+    var datePrefix: String {
+        guard let date = items.lazy.compactMap({ $0.creationDate }).min() else { return "Ohne Datum " }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date) + " "
+    }
+
     var summary: String {
         let dates = [items.first?.creationDate, items.last?.creationDate].compactMap { $0 }
         let labels = dates.map { $0.formatted(date: .numeric, time: .omitted) }
@@ -383,7 +569,7 @@ private struct ExportGroup: Identifiable {
     }
 
     // Dashboard supplies newest first. Process oldest first for stable region anchors.
-    static func planRegions(_ batch: [PHAsset], radius: Int) -> [ExportGroup] {
+    static func planRegions(_ batch: [PHAsset], radius: Int, precise: Bool) -> [ExportGroup] {
         var groups = [ExportGroup]()
         var unknown = Self(name: "Ohne Standort")
         // Only dated GPS originals can anchor a gap. Never chain inferred locations.
@@ -453,7 +639,9 @@ private struct ExportGroup: Identifiable {
         assignPending(before: nil)
         if !unknown.items.isEmpty { groups.append(unknown) }
         for i in groups.indices {
-            let point = groups[i].representativeLocation()
+            let prefix = groups[i].datePrefix
+            groups[i].name = prefix + groups[i].name
+            let point = groups[i].representativeLocation(precise: precise)
             groups[i].namingPoint = point
         }
         return groups
@@ -477,6 +665,7 @@ private struct ExportGroup: Identifiable {
 
 private struct FolderPreview: View {
     @Binding var groups: [ExportGroup]
+    let lodging: Bool
     let proceed: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var busy = false
@@ -492,7 +681,6 @@ private struct FolderPreview: View {
             defer { if !Task.isCancelled { busy = false; progress = "" } }
             var cache = [String: String]()
             var failures = 0
-            let geocoder = CLGeocoder()
             for (offset, entry) in pending.enumerated() {
                 guard !Task.isCancelled, let point = entry.namingPoint else { return }
                 progress = "Ortsnamen · \(offset + 1) von \(pending.count)"
@@ -503,19 +691,12 @@ private struct FolderPreview: View {
                         city = cached
                     } else {
                         if offset > 0 { try await Task.sleep(nanoseconds: 1_500_000_000) }
-                        let places = try await geocoder.reverseGeocodeLocation(point, preferredLocale: Locale(identifier: "de_DE"))
-                        guard let place = places.first,
-                              let label = place.locality ?? place.subAdministrativeArea ?? place.administrativeArea ?? place.country
-                        else { throw Problem("Kein Ort") }
-                        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
-                        city = label.components(separatedBy: forbidden).joined(separator: "-")
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !city.isEmpty else { throw Problem("Kein Ort") }
+                        city = try await PlaceNames.label(point, lodging: lodging)
                         cache[key] = city
                     }
                     guard !Task.isCancelled, let index = groups.firstIndex(where: { $0.id == entry.id }),
                           groups[index].name == entry.name else { continue }
-                    let base = "Region " + city
+                    let base = entry.datePrefix + city
                     var proposed = base
                     var suffix = 2
                     while groups.contains(where: { $0.id != entry.id && $0.name.caseInsensitiveCompare(proposed) == .orderedSame }) {
@@ -540,7 +721,7 @@ private struct FolderPreview: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Unterordner prüfen").font(.title2.bold())
             Text("Namen direkt bearbeiten. Gleiche Namen legen Gruppen zusammen. Neue Namen können bei erneutem Export Kopien erzeugen.")
-            Text("„Ortsname“ fragt bei Apple den Ort mit den meisten Aufnahmen im 5-km-Umkreis ab (Stichprobe).").foregroundStyle(.secondary)
+            Text("Das Datum entspricht der ersten Aufnahme der Gruppe. Ortsnamen sind Vorschläge von Apple Karten.").foregroundStyle(.secondary)
             List($groups) { $group in
                 HStack {
                     VStack(alignment: .leading) {
@@ -572,5 +753,213 @@ private struct FolderPreview: View {
         }.padding(20).frame(width: 620, height: 460)
         .onAppear { startLookup(groups) }
         .onDisappear { lookup?.cancel() }
+    }
+}
+
+private struct Station: Codable {
+    var host = ""
+    var share = ""
+    var user = ""
+    var subfolder = "PhotoSyncDS"
+    var source = ""
+    var enabled = false
+    var regions = false
+    var radius = 30
+    var lodging = false
+
+    static func read() -> Station {
+        guard let data = UserDefaults.standard.data(forKey: "station"),
+              let value = try? JSONDecoder().decode(Station.self, from: data) else { return Station() }
+        return value
+    }
+
+    var address: URL? {
+        guard !host.isEmpty, host.range(of: "^[A-Za-z0-9.-]+$", options: .regularExpression) != nil,
+              ExportGroup.validName(share), !user.isEmpty else { return nil }
+        var c = URLComponents()
+        c.scheme = "smb"
+        c.host = host
+        c.user = user
+        c.path = "/" + share
+        return c.url
+    }
+
+    func mount() -> URL? {
+        guard address != nil else { return nil }
+        let keys: Set<URLResourceKey> = [.volumeURLForRemountingKey]
+        let disks = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys), options: []) ?? []
+        return disks.first { disk in
+            guard let values = try? disk.resourceValues(forKeys: keys),
+                  let remote = values.volumeURLForRemounting,
+                  remote.scheme?.lowercased() == "smb",
+                  remote.host?.lowercased() == host.lowercased(),
+                  remote.pathComponents.count == 2,
+                  remote.lastPathComponent.caseInsensitiveCompare(share) == .orderedSame else { return false }
+            return remote.user == nil || remote.user == "" || remote.user?.removingPercentEncoding?.lowercased() == user.lowercased()
+        }
+    }
+
+    func target(_ disk: URL) throws -> URL {
+        guard mount()?.path == disk.path, ExportGroup.validName(subfolder) else {
+            throw Problem("SMB-Freigabe oder Zielordner ungültig")
+        }
+        return try ExportGroup(name: subfolder).destination(in: disk)
+    }
+}
+
+private struct StationEditor: View {
+    @State var config: Station
+    let albums: [PHAssetCollection]
+    let save: (Station, Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Synology · SMB").font(.title2.bold())
+            Form {
+                TextField("IP-Adresse oder Hostname", text: $config.host)
+                TextField("Freigabe", text: $config.share, prompt: Text("photo"))
+                TextField("Benutzername", text: $config.user)
+                TextField("Zielordner in der Freigabe", text: $config.subfolder)
+            }
+            Text("„Verbinden“ öffnet die macOS-Anmeldung. Dort das Kennwort eingeben und bei Bedarf im Schlüsselbund sichern.").foregroundStyle(.secondary)
+            Divider()
+            Toggle("Beim Einbinden der Freigabe automatisch sichern", isOn: $config.enabled)
+            if config.enabled {
+                Picker("Quelle", selection: $config.source) {
+                    Text("Bitte auswählen").tag("")
+                    Text("Gesamte Fotomediathek").tag("*")
+                    ForEach(albums, id: \.localIdentifier) { album in
+                        Text(album.localizedTitle ?? "Album").tag(album.localIdentifier)
+                    }
+                }
+                Text("Einweg-Export beim Start oder Verbinden, solange die App läuft. Alle Aufnahmen der Quelle, unabhängig von Markierung und Datumsfilter. Keine Löschungen.").font(.caption)
+                Toggle("Automatische Namensvergabe über Apple Karten", isOn: $config.regions)
+                if config.regions {
+                    Picker("Umkreis", selection: $config.radius) {
+                        ForEach([5,10,20,30,50,100], id: \.self) { Text("\($0) km").tag($0) }
+                    }
+                    Toggle("Campingplätze und Hotels suchen", isOn: $config.lodging)
+                    Text(config.lodging ? "Genauere GPS-Position je Gruppe an Apple. Treffer sind Schätzungen." : "Gerundete GPS-Position je Gruppe an Apple.").font(.caption)
+                }
+            }
+            HStack {
+                Button("Abbrechen") { dismiss() }
+                Spacer()
+                Group {
+                    Button("Speichern") { save(config, false); dismiss() }
+                    Button("Speichern und verbinden") { save(config, true); dismiss() }
+                        .buttonStyle(.borderedProminent)
+                }.disabled(config.address == nil || !ExportGroup.validName(config.subfolder) || (config.enabled && config.source.isEmpty))
+            }
+        }.padding(24).frame(width: 560)
+    }
+}
+
+private enum PlaceNames {
+    static func label(_ point: CLLocation, lodging: Bool) async throws -> String {
+        var title: String?
+        if lodging {
+            let request = MKLocalPointsOfInterestRequest(center: point.coordinate, radius: 300)
+            request.pointOfInterestFilter = MKPointOfInterestFilter(including: [.campground, .hotel])
+            if let result = try? await MKLocalSearch(request: request).start() {
+                let hits = result.mapItems.compactMap { item -> (Double, String)? in
+                    guard let name = item.name, let location = item.placemark.location else { return nil }
+                    let distance = location.distance(from: point)
+                    let limit: Double = item.pointOfInterestCategory == .campground ? 300 : 80
+                    return distance <= limit ? (distance, name) : nil
+                }.sorted { $0.0 < $1.0 }
+                if let first = hits.first, hits.count == 1 || hits[1].0 > first.0 + 40 { title = first.1 }
+            }
+        }
+        try Task.checkCancellation()
+        if title == nil {
+            let places = try await CLGeocoder().reverseGeocodeLocation(point, preferredLocale: Locale(identifier: "de_DE"))
+            if let place = places.first {
+                title = place.locality ?? place.subAdministrativeArea ?? place.administrativeArea ?? place.country
+            }
+        }
+        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
+        let clean = (title ?? "").components(separatedBy: forbidden).joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { throw Problem("Kein Ort gefunden") }
+        return clean
+    }
+}
+
+enum ExportHistory {
+    static func identity(_ url: URL) -> String {
+        guard let v = try? url.resourceValues(forKeys: [.volumeURLKey, .volumeURLForRemountingKey]),
+              let volume = v.volume, let remote = v.volumeURLForRemounting,
+              remote.scheme?.lowercased() == "smb", let host = remote.host,
+              url.standardizedFileURL.pathComponents.starts(with: volume.standardizedFileURL.pathComponents)
+        else { return url.standardizedFileURL.path }
+        let relative = url.standardizedFileURL.pathComponents.dropFirst(volume.standardizedFileURL.pathComponents.count)
+        return "smb://" + host.lowercased() + remote.path + "/" + relative.joined(separator: "/")
+    }
+
+    static func index(_ path: String, _ id: String) throws -> URL {
+        let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                               appropriateFor: nil, create: false)
+        let key = SHA256.hash(data: Data((path + "|" + id).utf8)).map { String(format: "%02x", $0) }.joined()
+        return base.appendingPathComponent("PhotoSyncDS/Index").appendingPathComponent(key)
+    }
+
+    struct Entry {
+        let folder: URL
+        let key: String
+    }
+
+    static func catalog(_ root: URL) -> [Entry] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        let children = (try? FileManager.default.contentsOfDirectory(at: root,
+            includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])) ?? []
+        let folders = [root] + children.filter {
+            guard let v = try? $0.resourceValues(forKeys: keys) else { return false }
+            return v.isDirectory == true && v.isSymbolicLink != true
+        }
+        return folders.map { Entry(folder: $0, key: identity($0)) }
+    }
+
+    static func current(_ asset: PHAsset, folders: [Entry]) -> Bool {
+        guard let date = asset.modificationDate else { return false }
+        for entry in folders {
+            let folder = entry.folder
+            let candidates = entry.key == folder.standardizedFileURL.path ? [entry.key] : [entry.key, folder.standardizedFileURL.path]
+            guard let data = candidates.lazy.compactMap({ key -> Data? in
+                guard let url = try? ExportHistory.index(key, asset.localIdentifier) else { return nil }
+                return try? Data(contentsOf: url)
+            }).first,
+                  let record = try? JSONDecoder().decode(Record.self, from: data),
+                  record.modified == date, !record.hashes.isEmpty,
+                  (record.stem as NSString).lastPathComponent == record.stem else { continue }
+            if record.hashes.keys.allSatisfy({ ext in
+                guard ext == "MOV" || ext == "HEIC" else { return false }
+                let url = folder.appendingPathComponent(record.stem + "." + ext)
+                guard let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey]) else { return false }
+                return v.isRegularFile == true && v.isSymbolicLink != true && (v.fileSize ?? 0) > 0
+            }) { return true }
+        }
+        return false
+    }
+}
+
+private struct ExportBadge: View {
+    let asset: PHAsset
+    let folders: [ExportHistory.Entry]
+    let revision: Int
+    @State private var checked = false
+    var body: some View {
+        Image(systemName: "checkmark.circle.fill")
+            .foregroundStyle(.green).opacity(checked && !folders.isEmpty ? 1 : 0)
+            .help("Version im Exportindex und Dateien am Ziel vorhanden")
+            .task(id: revision) {
+                checked = false
+                guard !folders.isEmpty else { return }
+                let item = asset, paths = folders
+                let result = await Task.detached(priority: .utility) {
+                    ExportHistory.current(item, folders: paths)
+                }.value
+                if !Task.isCancelled { checked = result }
+            }
     }
 }

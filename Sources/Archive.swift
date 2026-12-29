@@ -10,7 +10,11 @@ struct Record: Codable {
 actor Archive {
     let folder: URL
     let fm = FileManager.default
-    init(_ folder: URL) { self.folder = folder }
+    private let indexRoot: String
+    init(_ folder: URL) {
+        self.folder = folder
+        self.indexRoot = ExportHistory.identity(folder)
+    }
 
     func digest(_ url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
@@ -37,9 +41,22 @@ actor Archive {
         let cache = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("PhotoSyncDS/Index")
         try fm.createDirectory(at: cache, withIntermediateDirectories: true)
-        let key = SHA256.hash(data: Data((folder.standardizedFileURL.path + "|" + asset.localIdentifier).utf8))
+        let key = SHA256.hash(data: Data((indexRoot + "|" + asset.localIdentifier).utf8))
             .map { String(format:"%02x", $0) }.joined()
         let index = cache.appendingPathComponent(key)
+        // Adopt an older mount-path index only if its files match this share.
+        if indexRoot != folder.standardizedFileURL.path, !fm.fileExists(atPath: index.path),
+           let legacy = try? ExportHistory.index(folder.standardizedFileURL.path, asset.localIdentifier),
+           let data = try? Data(contentsOf: legacy),
+           let record = try? JSONDecoder().decode(Record.self, from: data),
+           (record.stem as NSString).lastPathComponent == record.stem,
+           !record.hashes.isEmpty, record.hashes.allSatisfy({ entry in
+               guard extensions.contains(entry.key) else { return false }
+               let url = folder.appendingPathComponent(record.stem + "." + entry.key)
+               return (try? digest(url)) == entry.value
+           }) {
+            try data.write(to: index, options: .withoutOverwriting)
+        }
         let old = try fm.fileExists(atPath:index.path) ? JSONDecoder().decode(Record.self, from: Data(contentsOf:index)) : nil
         var stem = old?.stem ?? name
         func target(_ ext: String) -> URL { folder.appendingPathComponent(stem + "." + ext) }
