@@ -29,8 +29,47 @@ actor Archive {
         return Data(hash.finalize()).base64EncodedString()
     }
 
-    func save(_ asset: PHAsset) async throws -> String {
+    // Only touch files just installed or already verified against our index.
+    private func applyDates(_ files: [URL], captured: Date?, edited: Date?) -> String {
+        guard let captured = captured else { return " · Aufnahmedatum fehlt" }
+        let modified = edited ?? captured
+        var warnings = [String]()
+        for file in files {
+            do {
+                let info = try fm.attributesOfItem(atPath: file.path)
+                guard (info[.type] as? FileAttributeType) == .typeRegular else {
+                    throw Problem("Keine reguläre Datei")
+                }
+                func matches(_ value: Any?, _ expected: Date) -> Bool {
+                    guard let date = value as? Date else { return false }
+                    return abs(date.timeIntervalSince(expected)) < 1
+                }
+                let needsCreation = !matches(info[.creationDate], captured)
+                let needsModification = !matches(info[.modificationDate], modified)
+                if !needsCreation && !needsModification { continue }
+                // Some SMB volumes allow mtime but don't support setting birth time.
+                if needsCreation {
+                    try? fm.setAttributes([.creationDate: captured], ofItemAtPath: file.path)
+                }
+                try? fm.setAttributes([.modificationDate: modified], ofItemAtPath: file.path)
+                let actual = try fm.attributesOfItem(atPath: file.path)
+                if !matches(actual[.creationDate], captured) {
+                    warnings.append(file.lastPathComponent + " Erstelldatum abweichend")
+                }
+                if !matches(actual[.modificationDate], modified) {
+                    warnings.append(file.lastPathComponent + " Änderungsdatum abweichend")
+                }
+            } catch {
+                warnings.append(file.lastPathComponent + " " + error.localizedDescription)
+            }
+        }
+        return warnings.isEmpty ? "" : " · Warnung · " + warnings.joined(separator: ", ")
+    }
+
+    func save(_ asset: PHAsset) async throws -> (message: String, dateWarning: Bool) {
         let resources = PHAssetResource.assetResources(for: asset)
+        let adjusted = resources.contains { $0.type == .adjustmentData }
+        let edited = adjusted ? asset.modificationDate : nil
         let video = asset.mediaType == .video
         let live = resources.first { $0.type == .fullSizePairedVideo } ?? resources.first { $0.type == .pairedVideo }
         let paired = !video && (live != nil || asset.mediaSubtypes.contains(.photoLive))
@@ -74,7 +113,8 @@ actor Archive {
             known[ext] = hash
         }
         if known.count == extensions.count && asset.modificationDate != nil && old?.modified == asset.modificationDate {
-            return "Unverändert · " + stem
+            let warning = applyDates(extensions.map(target), captured: asset.creationDate, edited: edited)
+            return ("Geprüft · " + stem + warning, !warning.isEmpty)
         }
         let stage = folder.appendingPathComponent(".PhotoSync-" + UUID().uuidString)
         try fm.createDirectory(at:stage, withIntermediateDirectories:false)
@@ -117,6 +157,7 @@ actor Archive {
             throw cause
         }
         let note = paired ? (live?.type == .pairedVideo ? " · Original-MOV" : " · bearbeitete MOV") : ""
-        return "Gesichert · " + stem + note
+        let warning = applyDates(extensions.map(target), captured: asset.creationDate, edited: edited)
+        return ("Gesichert · " + stem + note + warning, !warning.isEmpty)
     }
 }

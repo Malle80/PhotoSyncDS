@@ -62,7 +62,6 @@ private struct CaptureFilter: Equatable {
 struct Dashboard: View {
     @State private var manualName = ""
     @State private var mode: FolderMode = .flat
-    @State private var radius = 30
     @State private var groups = [ExportGroup]()
     @State private var preview = false
     @State private var accepted = false
@@ -76,13 +75,12 @@ struct Dashboard: View {
     @State private var selected = Set<String>()
     @State private var station = Station.read()
     @State private var disk: URL?
-    @State private var exportYear = String(Calendar(identifier: .gregorian).component(.year, from: Date()))
+    @AppStorage("exportYear") private var exportYear = String(Calendar(identifier: .gregorian).component(.year, from: Date()))
     @State private var usingStation = false
     @State private var editingStation = false
     @State private var badgeFolders = [ExportHistory.Entry]()
     @State private var badgeTask: Task<Void, Never>?
     @State private var revision = 0
-    @State private var lodging = false
     @State private var folder: URL?
     @State private var status = "Bitte Fotomediathek freigeben"
     @State private var log = ""
@@ -118,10 +116,7 @@ struct Dashboard: View {
             }.disabled(running || !authorized)
             dateControls
                 .disabled(running || !authorized)
-                .onChange(of: filter) { _, value in
-                    if value.mode == .year { exportYear = String(value.year) }
-                    applyFilter()
-                }
+                .onChange(of: filter) { _, _ in applyFilter() }
             List(assets,id: \.localIdentifier,selection:$selected) { asset in
                 HStack(spacing:12) {
                     ExportBadge(asset: asset, folders: badgeFolders, revision: revision)
@@ -133,20 +128,12 @@ struct Dashboard: View {
                         .frame(width:90,alignment:.trailing)
                 }.padding(.vertical,2).tag(asset.localIdentifier)
             }.disabled(running).listStyle(.inset).clipShape(RoundedRectangle(cornerRadius:10))
-            stationBar
             HStack {
-                Button("Zielordner wählen …") {
-                    let panel = NSOpenPanel()
-                    panel.canChooseDirectories = true
-                    panel.canChooseFiles = false
-                    panel.canCreateDirectories = true
-                    if panel.runModal() == .OK { usingStation = false; folder = panel.url; refreshBadges() }
-                }.disabled(running)
-                if usingStation {
-                    yearPicker
-                }
-                Text(badgeRoot?.path ?? "Im Finder verbundene DiskStation oder lokalen Ordner wählen")
+                settingsMenu
+                Text(badgeRoot?.path ?? "Bitte in den Einstellungen ein Ziel wählen")
                     .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                Spacer()
+                if station.enabled { Text("Auto-Sync aktiv").foregroundStyle(.teal) }
             }
             folderControls.disabled(running)
             Divider()
@@ -195,7 +182,7 @@ struct Dashboard: View {
             if accepted { confirm = true } else { groups = [] }
             accepted = false
         }) {
-            FolderPreview(groups: $groups, lodging: lodging) {
+            FolderPreview(groups: $groups, lodging: station.lodging) {
                 accepted = true
                 preview = false
             }
@@ -212,19 +199,52 @@ struct Dashboard: View {
     }
 
 
-    private var stationBar: some View {
-        HStack {
-            Button("Synology …") { editingStation = true }
+    private var settingsMenu: some View {
+        Menu {
+            Button("Synology konfigurieren …") { editingStation = true }
             if station.address != nil {
-                Button("Verbinden") { connect() }
+                Button(disk == nil ? "Synology verbinden" : "Synology als Ziel verwenden") {
+                    if let volume = station.mount() {
+                        disk = volume
+                        usingStation = true
+                        folder = volume
+                        refreshBadges()
+                    } else { connect() }
+                }
                 if station.enabled {
                     Button("Jetzt synchronisieren") { checkStation(force: true) }
                 }
-                Text(disk == nil ? "Freigabe getrennt" : "SMB verbunden")
-                    .foregroundStyle(.secondary)
-                if station.enabled { Text("Auto-Sync aktiv").foregroundStyle(.teal) }
             }
-        }.disabled(running)
+            Button("Zielordner wählen …") {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = true
+                panel.canChooseFiles = false
+                panel.canCreateDirectories = true
+                if panel.runModal() == .OK {
+                    usingStation = false
+                    folder = panel.url
+                    refreshBadges()
+                }
+            }
+            yearPicker
+            Divider()
+            Picker("Umkreis", selection: $station.radius) {
+                ForEach([5, 10, 20, 30, 50, 100], id: \.self) { Text("\($0) km").tag($0) }
+            }.pickerStyle(.menu)
+            Toggle("Campingplätze und Hotels in Apple Karten suchen", isOn: $station.lodging)
+            Text(station.lodging ? "Genauere GPS-Position an Apple" : "Gerundete GPS-Position an Apple")
+        } label: {
+            Label("Einstellungen", systemImage: "gearshape")
+        }
+        .fixedSize()
+        .disabled(running)
+        .onChange(of: station.radius) { _, _ in saveSettings() }
+        .onChange(of: station.lodging) { _, _ in saveSettings() }
+        .onChange(of: exportYear) { _, _ in refreshBadges() }
+    }
+
+    private func saveSettings() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(station), forKey: "station")
     }
 
     @MainActor private func connect() {
@@ -248,8 +268,7 @@ struct Dashboard: View {
                 Text(String(year)).tag(String(year))
             }
             Text("Ohne Datum").tag("Ohne Datum")
-        }.fixedSize().disabled(running)
-        .onChange(of: exportYear) { _, _ in refreshBadges() }
+        }.pickerStyle(.menu)
     }
 
     @MainActor private func refreshBadges() {
@@ -358,20 +377,12 @@ struct Dashboard: View {
                 Picker("Unterordner", selection: $mode) {
                     ForEach(FolderMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.fixedSize()
-                if mode == .region {
-                    Picker("Umkreis", selection: $radius) {
-                        ForEach([5, 10, 20, 30, 50, 100], id: \.self) { Text("\($0) km").tag($0) }
-                    }.fixedSize()
-                } else if mode == .manual {
+                if mode == .manual {
                     TextField("Ordnername", text: $manualName).textFieldStyle(.roundedBorder)
                 }
                 Spacer()
             }
-            if mode == .region {
-                Toggle("Campingplätze und Hotels suchen (genauere GPS-Position an Apple)", isOn: $lodging)
-                Text(lodging ? "Vorschläge aus Apple Karten bitte prüfen." : "Eine gerundete GPS-Position je Gruppe an Apple.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if mode == .manual && !manualName.isEmpty && !ExportGroup.validName(manualName) {
+            if mode == .manual && !manualName.isEmpty && !ExportGroup.validName(manualName) {
                 Text("Bitte einen gültigen einzelnen Ordnernamen ohne Pfad eingeben.")
                     .font(.caption).foregroundStyle(.red)
             }
@@ -470,8 +481,8 @@ struct Dashboard: View {
             break
         }
         stop = false
-        let km = radius
-        let precise = lodging
+        let km = station.radius
+        let precise = station.lodging
         planning = true
         status = "Export wird vorbereitet …"
         Task {
@@ -494,6 +505,7 @@ struct Dashboard: View {
         groups = []
         total = plan.reduce(0) { $0 + $1.items.count }
         var errors = 0
+        var dateWarnings = 0
         for group in plan {
             if usingStation && (disk == nil || station.mount() != disk) { status = "Synology getrennt"; return }
             if stop { break }
@@ -523,7 +535,9 @@ struct Dashboard: View {
                 }
                 status = "Exportiere \(done+1) von \(total)"
                 do {
-                    let message = try await archive.save(item)
+                    let result = try await archive.save(item)
+                    let message = result.message
+                    if result.dateWarning { dateWarnings += 1 }
                     log = message + (group.name.isEmpty ? "" : " · " + group.name) + "\n" + log
                 } catch {
                     errors += 1
@@ -535,6 +549,7 @@ struct Dashboard: View {
             }
         }
         status = "\(done) von \(total) geprüft · \(errors) Fehler"
+        if dateWarnings > 0 { status += " · \(dateWarnings) Datumswarnungen" }
     }
 }
 
@@ -865,7 +880,7 @@ private struct StationEditor: View {
                 TextField("IP-Adresse oder Hostname", text: $config.host)
                 TextField("Freigabe", text: $config.share, prompt: Text("photo"))
                 TextField("Benutzername", text: $config.user)
-                Text("Den Jahresordner wählst du beim Export.").font(.caption)
+                Text("Den Jahresordner für manuelle Exporte wählst du in den Einstellungen.").font(.caption)
             }
             Text("„Verbinden“ öffnet die macOS-Anmeldung. Dort das Kennwort eingeben und bei Bedarf im Schlüsselbund sichern.").foregroundStyle(.secondary)
             Divider()
@@ -881,11 +896,7 @@ private struct StationEditor: View {
                 Text("Beim Start oder Verbinden automatisch nach Aufnahmejahr sichern. Alle Aufnahmen der Quelle, unabhängig von Markierung und Datumsfilter. Keine Löschungen.").font(.caption)
                 Toggle("Automatische Namensvergabe über Apple Karten", isOn: $config.regions)
                 if config.regions {
-                    Picker("Umkreis", selection: $config.radius) {
-                        ForEach([5,10,20,30,50,100], id: \.self) { Text("\($0) km").tag($0) }
-                    }
-                    Toggle("Campingplätze und Hotels suchen", isOn: $config.lodging)
-                    Text(config.lodging ? "Genauere GPS-Position je Gruppe an Apple. Treffer sind Schätzungen." : "Gerundete GPS-Position je Gruppe an Apple.").font(.caption)
+                    Text("Umkreis und Unterkunftssuche gelten auch für Auto-Sync. Du findest sie unter Einstellungen.").font(.caption)
                 }
             }
             HStack {
