@@ -31,7 +31,35 @@ struct Thumbnail: View {
     }
 }
 
+private struct CaptureFilter: Equatable {
+    enum Mode: Hashable { case all, year, range }
+    var mode: Mode = .all
+    var year = Calendar.current.component(.year, from: Date())
+    var from = Date()
+    var through = Date()
+
+    func bounds(in calendar: Calendar) -> Range<Date>? {
+        switch mode {
+        case .all:
+            return nil
+        case .year:
+            guard let start = calendar.date(from: DateComponents(year: year, month: 1, day: 1)),
+                  let end = calendar.date(byAdding: .year, value: 1, to: start)
+            else { return Date.distantPast..<Date.distantPast }
+            return start..<end
+        case .range:
+            let start = calendar.startOfDay(for: from)
+            guard let end = calendar.dateInterval(of: .day, for: through)?.end, start < end
+            else { return start..<start }
+            return start..<end
+        }
+    }
+}
+
 struct Dashboard: View {
+    @State private var filter = CaptureFilter()
+    @State private var albumAssets = [PHAsset]()
+    @State private var years = [Int]()
     @State private var albums = [PHAssetCollection]()
     @State private var album = ""
     @State private var assets = [PHAsset]()
@@ -69,6 +97,9 @@ struct Dashboard: View {
                 Button("Alle auswählen") { selected = Set(assets.map(\.localIdentifier)) }
                 Button("Keine") { selected.removeAll() }
             }.disabled(running || !authorized)
+            dateControls
+                .disabled(running || !authorized)
+                .onChange(of: filter) { _, _ in applyFilter() }
             List(assets,id: \.localIdentifier,selection:$selected) { asset in
                 HStack(spacing:12) {
                     Thumbnail(asset:asset).id(asset.localIdentifier)
@@ -118,11 +149,32 @@ struct Dashboard: View {
         }
     }
 
+    private var dateControls: some View {
+        HStack {
+            Picker("Aufnahmedatum", selection: $filter.mode) {
+                Text("Alle").tag(CaptureFilter.Mode.all)
+                Text("Jahr").tag(CaptureFilter.Mode.year)
+                Text("Zeitraum").tag(CaptureFilter.Mode.range)
+            }.fixedSize()
+            if filter.mode == .year {
+                Picker("Jahr", selection: $filter.year) {
+                    ForEach(years, id: \.self) { year in
+                        Text(String(year)).tag(year)
+                    }
+                }.labelsHidden().frame(width: 100)
+            } else if filter.mode == .range {
+                DatePicker("Von", selection: $filter.from, displayedComponents: .date)
+                DatePicker("Bis", selection: $filter.through, displayedComponents: .date)
+            }
+            Spacer()
+        }
+    }
+
     @MainActor func load() async {
         let access = await PHPhotoLibrary.requestAuthorization(for:.readWrite)
         authorized = access == .authorized || access == .limited
         guard authorized else {
-            assets = []; selected.removeAll()
+            albumAssets = []; assets = []; selected.removeAll()
             status = "Zugriff unter Systemeinstellungen › Datenschutz & Sicherheit › Fotos erlauben"
             return
         }
@@ -140,9 +192,35 @@ struct Dashboard: View {
         if let item = albums.first(where: { $0.localIdentifier == album }) {
             result = PHAsset.fetchAssets(in:item,options:options)
         } else { result = PHAsset.fetchAssets(with:options) }
-        assets = result.objects(at:IndexSet(integersIn:0..<result.count))
+        albumAssets = result.objects(at:IndexSet(integersIn:0..<result.count))
+        let calendar = Calendar.current
+        let current = calendar.component(.year, from: Date())
+        var available: Set<Int> = [current, current - 1, filter.year]
+        for asset in albumAssets {
+            if let date = asset.creationDate {
+                available.insert(calendar.component(.year, from: date))
+            }
+        }
+        years = available.sorted(by: >)
+        applyFilter()
+    }
+
+    private func applyFilter() {
         selected.removeAll()
-        status = "Aufnahmen oder ganzes Album auswählen"
+        if let bounds = filter.bounds(in: .current) {
+            guard !bounds.isEmpty else {
+                assets = []
+                status = "Das Enddatum liegt vor dem Startdatum."
+                return
+            }
+            assets = albumAssets.filter { asset in
+                guard let date = asset.creationDate else { return false }
+                return bounds.contains(date)
+            }
+        } else {
+            assets = albumAssets
+        }
+        status = assets.isEmpty ? "Keine passenden Aufnahmen" : "Aufnahmen auswählen"
     }
 
     @MainActor func run() async {
