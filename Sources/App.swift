@@ -344,6 +344,7 @@ private struct ExportGroup: Identifiable {
     let id = UUID()
     var name: String
     var items: [PHAsset] = []
+    var inferredCount = 0
     var anchor: CLLocation?
     var namingPoint: CLLocation?
 
@@ -385,11 +386,50 @@ private struct ExportGroup: Identifiable {
     static func planRegions(_ batch: [PHAsset], radius: Int) -> [ExportGroup] {
         var groups = [ExportGroup]()
         var unknown = Self(name: "Ohne Standort")
+        // Only dated GPS originals can anchor a gap. Never chain inferred locations.
+        typealias Neighbor = (time: Date, region: Int)
+        var previous: Neighbor?
+        var pending = [PHAsset]()
+
+        func assignPending(before next: Neighbor?) {
+            for photo in pending {
+                guard let time = photo.creationDate else {
+                    unknown.items.append(photo)
+                    continue
+                }
+                let left = previous.flatMap { neighbor -> Int? in
+                    let seconds = time.timeIntervalSince(neighbor.time)
+                    return (0...7200).contains(seconds) ? neighbor.region : nil
+                }
+                let right = next.flatMap { neighbor -> Int? in
+                    let seconds = neighbor.time.timeIntervalSince(time)
+                    return (0...7200).contains(seconds) ? neighbor.region : nil
+                }
+                let region: Int?
+                if let a = left, let b = right {
+                    region = a == b ? a : nil
+                } else if let neighbor = previous, let a = left, time.timeIntervalSince(neighbor.time) <= 1800 {
+                    region = a
+                } else if let neighbor = next, let b = right, neighbor.time.timeIntervalSince(time) <= 1800 {
+                    region = b
+                } else {
+                    region = nil
+                }
+                if let index = region {
+                    groups[index].items.append(photo)
+                    groups[index].inferredCount += 1
+                } else {
+                    unknown.items.append(photo)
+                }
+            }
+            pending.removeAll(keepingCapacity: true)
+        }
+
         for item in batch.reversed() {
             let point = item.location.flatMap { location -> CLLocation? in
-                CLLocationCoordinate2DIsValid(location.coordinate) ? location : nil
+                CLLocationCoordinate2DIsValid(location.coordinate) && location.horizontalAccuracy >= 0 ? location : nil
             }
-            guard let point = point else { unknown.items.append(item); continue }
+            guard let point = point else { pending.append(item); continue }
             var best: Int?
             var limit = Double(radius) * 1000
             for index in groups.indices {
@@ -397,14 +437,20 @@ private struct ExportGroup: Identifiable {
                 let distance = point.distance(from: anchor)
                 if distance <= limit { best = index; limit = distance }
             }
-            if let best = best {
-                groups[best].items.append(item)
-            } else {
+            let region = best ?? groups.count
+            if best == nil {
                 let c = point.coordinate
                 let label = String(format: "Region %.3f, %.3f", c.latitude, c.longitude)
-                groups.append(Self(name: label, items: [item], anchor: point))
+                groups.append(Self(name: label, anchor: point))
             }
+            if let time = item.creationDate {
+                let current: Neighbor = (time, region)
+                assignPending(before: current)
+                previous = current
+            }
+            groups[region].items.append(item)
         }
+        assignPending(before: nil)
         if !unknown.items.isEmpty { groups.append(unknown) }
         for i in groups.indices {
             let point = groups[i].representativeLocation()
@@ -500,6 +546,10 @@ private struct FolderPreview: View {
                     VStack(alignment: .leading) {
                         TextField("Ordnername", text: $group.name).textFieldStyle(.roundedBorder)
                         Text(group.summary).font(.caption)
+                        if group.inferredCount > 0 {
+                            Text("Davon ohne GPS nach Uhrzeit zugeordnet: \(group.inferredCount)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         if !group.valid { Text("Ungültiger Ordnername").foregroundStyle(.red) }
                     }
                     if group.namingPoint != nil {
