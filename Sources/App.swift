@@ -76,6 +76,7 @@ struct Dashboard: View {
     @State private var selected = Set<String>()
     @State private var station = Station.read()
     @State private var disk: URL?
+    @State private var exportYear = String(Calendar(identifier: .gregorian).component(.year, from: Date()))
     @State private var usingStation = false
     @State private var editingStation = false
     @State private var badgeFolders = [ExportHistory.Entry]()
@@ -117,7 +118,10 @@ struct Dashboard: View {
             }.disabled(running || !authorized)
             dateControls
                 .disabled(running || !authorized)
-                .onChange(of: filter) { _, _ in applyFilter() }
+                .onChange(of: filter) { _, value in
+                    if value.mode == .year { exportYear = String(value.year) }
+                    applyFilter()
+                }
             List(assets,id: \.localIdentifier,selection:$selected) { asset in
                 HStack(spacing:12) {
                     ExportBadge(asset: asset, folders: badgeFolders, revision: revision)
@@ -138,7 +142,10 @@ struct Dashboard: View {
                     panel.canCreateDirectories = true
                     if panel.runModal() == .OK { usingStation = false; folder = panel.url; refreshBadges() }
                 }.disabled(running)
-                Text(folder?.path ?? "Im Finder verbundene DiskStation oder lokalen Ordner wählen")
+                if usingStation {
+                    yearPicker
+                }
+                Text(badgeRoot?.path ?? "Im Finder verbundene DiskStation oder lokalen Ordner wählen")
                     .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
             }
             folderControls.disabled(running)
@@ -197,6 +204,9 @@ struct Dashboard: View {
             Button("Abbrechen",role:.cancel) { groups = [] }
             Button("Export starten") { Task { await run() } }
         } message: {
+            if usingStation {
+                Text("Ziel: \(station.share)/\(exportYear) · \(selected.count) Aufnahmen")
+            }
             Text("Bereits von dieser App exportierte Dateien werden bei neuen Bearbeitungen aktualisiert. Fehlt die bearbeitete Live-MOV, wird die Original-MOV verwendet. Standortdaten können enthalten sein.")
         }
     }
@@ -226,14 +236,30 @@ struct Dashboard: View {
         }
     }
 
+    private var badgeRoot: URL? {
+        usingStation ? folder?.appendingPathComponent(exportYear, isDirectory: true) : folder
+    }
+
+    private var yearPicker: some View {
+        let now = Calendar(identifier: .gregorian).component(.year, from: Date())
+        let choices = Set(years + [Int(exportYear) ?? now] + Array((now - 20)...(now + 1))).sorted(by: >)
+        return Picker("Jahresordner", selection: $exportYear) {
+            ForEach(choices, id: \.self) { year in
+                Text(String(year)).tag(String(year))
+            }
+            Text("Ohne Datum").tag("Ohne Datum")
+        }.fixedSize().disabled(running)
+        .onChange(of: exportYear) { _, _ in refreshBadges() }
+    }
+
     @MainActor private func refreshBadges() {
         badgeTask?.cancel()
         badgeFolders = []
         revision += 1
-        guard let root = folder else { return }
+        guard let root = badgeRoot else { return }
         badgeTask = Task { @MainActor in
             let paths = await Task.detached(priority: .utility) { ExportHistory.catalog(root) }.value
-            guard !Task.isCancelled, folder == root else { return }
+            guard !Task.isCancelled, badgeRoot == root else { return }
             badgeFolders = paths
             revision += 1
         }
@@ -252,14 +278,9 @@ struct Dashboard: View {
         }
         guard force || disk != volume else { return }
         disk = volume
-        do {
-            folder = try station.target(volume)
-            usingStation = true
-            refreshBadges()
-        } catch {
-            status = "Synology-Ziel nicht verfügbar · " + error.localizedDescription
-            return
-        }
+        folder = volume
+        usingStation = true
+        refreshBadges()
         guard station.enabled, authorized else { status = "Synology verbunden"; return }
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
@@ -282,8 +303,7 @@ struct Dashboard: View {
         status = "Synchronisierung wird vorbereitet …"
         Task { @MainActor in
             var plan = await Task.detached(priority: .userInitiated) {
-                config.regions ? ExportGroup.planRegions(batch, radius: config.radius, precise: config.lodging)
-                    : [ExportGroup(name: "", items: batch)]
+                ExportGroup.syncPlan(batch, config: config)
             }.value
             if config.regions {
                 var names = Set<String>()
@@ -301,7 +321,7 @@ struct Dashboard: View {
                     }
                     status = "Ordner \(i + 1) von \(plan.count) bestimmen …"
                     let firstID = plan[i].items.first?.localIdentifier ?? ""
-                    let raw = [config.host.lowercased(), config.share, config.subfolder, config.source,
+                    let raw = [config.host.lowercased(), config.share, plan[i].yearFolder ?? "", config.source,
                                String(config.radius), String(config.lodging), firstID].joined(separator: "|")
                     let key = "region." + SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
                     plan[i].stationKey = key
@@ -315,13 +335,14 @@ struct Dashboard: View {
                             if ExportGroup.validName(name) { plan[i].name = name }
                         }
                     }
+                    let scope = (plan[i].yearFolder ?? "") + "/"
                     let base = plan[i].name
                     var suffix = 2
-                    while names.contains(plan[i].name.lowercased()) {
+                    while names.contains(scope + plan[i].name.lowercased()) {
                         plan[i].name = base + " (\(suffix))"
                         suffix += 1
                     }
-                    names.insert(plan[i].name.lowercased())
+                    names.insert(scope + plan[i].name.lowercased())
                 }
             }
             planning = false
@@ -478,7 +499,15 @@ struct Dashboard: View {
             if stop { break }
             let archive: Archive
             do {
-                archive = Archive(try group.destination(in: folder))
+                let root: URL
+                if usingStation {
+                    let year = group.yearFolder ?? exportYear
+                    guard !year.isEmpty else { throw Problem("Jahresordner fehlt") }
+                    root = try ExportGroup(name: year).destination(in: folder)
+                } else {
+                    root = folder
+                }
+                archive = Archive(try group.destination(in: root))
                 if let key = group.stationKey { UserDefaults.standard.set(group.name, forKey: key) }
             } catch {
                 errors += group.items.count
@@ -519,6 +548,7 @@ private struct ExportGroup: Identifiable {
     let id = UUID()
     var name: String
     var items: [PHAsset] = []
+    var yearFolder: String?
     var stationKey: String?
     var inferredCount = 0
     var anchor: CLLocation?
@@ -569,6 +599,24 @@ private struct ExportGroup: Identifiable {
     }
 
     // Dashboard supplies newest first. Process oldest first for stable region anchors.
+    static func syncPlan(_ batch: [PHAsset], config: Station) -> [ExportGroup] {
+        let calendar = Calendar(identifier: .gregorian)
+        let buckets = Dictionary(grouping: batch) { asset -> String in
+            guard let date = asset.creationDate else { return "Ohne Datum" }
+            return String(calendar.component(.year, from: date))
+        }
+        var result = [ExportGroup]()
+        for year in buckets.keys.sorted() {
+            guard let items = buckets[year] else { continue }
+            var parts = config.regions
+                ? planRegions(items, radius: config.radius, precise: config.lodging)
+                : [ExportGroup(name: "", items: items)]
+            for i in parts.indices { parts[i].yearFolder = year }
+            result.append(contentsOf: parts)
+        }
+        return result
+    }
+
     static func planRegions(_ batch: [PHAsset], radius: Int, precise: Bool) -> [ExportGroup] {
         var groups = [ExportGroup]()
         var unknown = Self(name: "Ohne Standort")
@@ -760,7 +808,6 @@ private struct Station: Codable {
     var host = ""
     var share = ""
     var user = ""
-    var subfolder = "PhotoSyncDS"
     var source = ""
     var enabled = false
     var regions = false
@@ -769,7 +816,12 @@ private struct Station: Codable {
 
     static func read() -> Station {
         guard let data = UserDefaults.standard.data(forKey: "station"),
-              let value = try? JSONDecoder().decode(Station.self, from: data) else { return Station() }
+              var value = try? JSONDecoder().decode(Station.self, from: data) else { return Station() }
+        // Require explicit opt-in again before changing a saved sync destination.
+        if let object = try? JSONSerialization.jsonObject(with: data),
+           let legacy = object as? [String: Any], legacy["subfolder"] != nil {
+            value.enabled = false
+        }
         return value
     }
 
@@ -799,12 +851,6 @@ private struct Station: Codable {
         }
     }
 
-    func target(_ disk: URL) throws -> URL {
-        guard mount()?.path == disk.path, ExportGroup.validName(subfolder) else {
-            throw Problem("SMB-Freigabe oder Zielordner ungültig")
-        }
-        return try ExportGroup(name: subfolder).destination(in: disk)
-    }
 }
 
 private struct StationEditor: View {
@@ -819,7 +865,7 @@ private struct StationEditor: View {
                 TextField("IP-Adresse oder Hostname", text: $config.host)
                 TextField("Freigabe", text: $config.share, prompt: Text("photo"))
                 TextField("Benutzername", text: $config.user)
-                TextField("Zielordner in der Freigabe", text: $config.subfolder)
+                Text("Den Jahresordner wählst du beim Export.").font(.caption)
             }
             Text("„Verbinden“ öffnet die macOS-Anmeldung. Dort das Kennwort eingeben und bei Bedarf im Schlüsselbund sichern.").foregroundStyle(.secondary)
             Divider()
@@ -832,7 +878,7 @@ private struct StationEditor: View {
                         Text(album.localizedTitle ?? "Album").tag(album.localIdentifier)
                     }
                 }
-                Text("Einweg-Export beim Start oder Verbinden, solange die App läuft. Alle Aufnahmen der Quelle, unabhängig von Markierung und Datumsfilter. Keine Löschungen.").font(.caption)
+                Text("Beim Start oder Verbinden automatisch nach Aufnahmejahr sichern. Alle Aufnahmen der Quelle, unabhängig von Markierung und Datumsfilter. Keine Löschungen.").font(.caption)
                 Toggle("Automatische Namensvergabe über Apple Karten", isOn: $config.regions)
                 if config.regions {
                     Picker("Umkreis", selection: $config.radius) {
@@ -849,7 +895,7 @@ private struct StationEditor: View {
                     Button("Speichern") { save(config, false); dismiss() }
                     Button("Speichern und verbinden") { save(config, true); dismiss() }
                         .buttonStyle(.borderedProminent)
-                }.disabled(config.address == nil || !ExportGroup.validName(config.subfolder) || (config.enabled && config.source.isEmpty))
+                }.disabled(config.address == nil || (config.enabled && config.source.isEmpty))
             }
         }.padding(24).frame(width: 560)
     }
