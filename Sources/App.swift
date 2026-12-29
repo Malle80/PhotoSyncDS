@@ -58,10 +58,9 @@ private struct CaptureFilter: Equatable {
 }
 
 struct Dashboard: View {
-    @AppStorage("automaticPlaceNames") private var automaticNames = true
+    @State private var manualName = ""
     @State private var mode: FolderMode = .flat
     @State private var radius = 30
-    @State private var gap = 2
     @State private var groups = [ExportGroup]()
     @State private var preview = false
     @State private var accepted = false
@@ -130,26 +129,7 @@ struct Dashboard: View {
                 Text(folder?.path ?? "Im Finder verbundene DiskStation oder lokalen Ordner wählen")
                     .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
             }
-            HStack {
-                Picker("Unterordner", selection: $mode) {
-                    ForEach(FolderMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.fixedSize()
-                if mode == .region {
-                    Picker("Umkreis", selection: $radius) {
-                        ForEach([5, 10, 20, 30, 50, 100], id: \.self) { Text("\($0) km").tag($0) }
-                    }.fixedSize()
-                    Text("Ab dem ersten Standort je Gruppe").font(.caption)
-                } else if mode == .trip {
-                    Stepper("Max. Abstand: \(gap) \(gap == 1 ? "Tag" : "Tage")", value: $gap, in: 1...14)
-                        .fixedSize()
-                    Text("Zwischen Aufnahmetagen").font(.caption)
-                }
-                Spacer()
-            }.disabled(running)
-            if mode != .flat {
-                Toggle("Ortsnamen automatisch ermitteln (eine gerundete GPS-Position je Gruppe an Apple)", isOn: $automaticNames)
-                    .disabled(running)
-            }
+            folderControls.disabled(running)
             Divider()
             HStack {
                 VStack(alignment:.leading) {
@@ -160,8 +140,8 @@ struct Dashboard: View {
                 if running {
                     Button("Nach dieser Aufnahme stoppen") { stop = true }.disabled(stop)
                 } else {
-                    Button(mode == .flat ? "Exportieren" : "Ordner prüfen …") { prepareExport() }.buttonStyle(.borderedProminent)
-                        .disabled(folder == nil || selected.isEmpty)
+                    Button(mode == .region ? "Ordner prüfen …" : "Exportieren") { prepareExport() }.buttonStyle(.borderedProminent)
+                        .disabled(folder == nil || selected.isEmpty || (mode == .manual && !ExportGroup.validName(manualName)))
                 }
             }
             if running { ProgressView(value:Double(done),total:Double(max(total,1))) }
@@ -174,7 +154,7 @@ struct Dashboard: View {
             if accepted { confirm = true } else { groups = [] }
             accepted = false
         }) {
-            FolderPreview(groups: $groups, mode: mode, automatic: automaticNames) {
+            FolderPreview(groups: $groups) {
                 accepted = true
                 preview = false
             }
@@ -184,6 +164,31 @@ struct Dashboard: View {
             Button("Export starten") { Task { await run() } }
         } message: {
             Text("Bereits von dieser App exportierte Dateien werden bei neuen Bearbeitungen aktualisiert. Fehlt die bearbeitete Live-MOV, wird die Original-MOV verwendet. Standortdaten können enthalten sein.")
+        }
+    }
+
+    private var folderControls: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Picker("Unterordner", selection: $mode) {
+                    ForEach(FolderMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.fixedSize()
+                if mode == .region {
+                    Picker("Umkreis", selection: $radius) {
+                        ForEach([5, 10, 20, 30, 50, 100], id: \.self) { Text("\($0) km").tag($0) }
+                    }.fixedSize()
+                } else if mode == .manual {
+                    TextField("Ordnername", text: $manualName).textFieldStyle(.roundedBorder)
+                }
+                Spacer()
+            }
+            if mode == .region {
+                Text("Für die Ortsnamen wird je Gruppe eine gerundete GPS-Position an Apple gesendet.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if mode == .manual && !manualName.isEmpty && !ExportGroup.validName(manualName) {
+                Text("Bitte einen gültigen einzelnen Ordnernamen ohne Pfad eingeben.")
+                    .font(.caption).foregroundStyle(.red)
+            }
         }
     }
 
@@ -264,19 +269,30 @@ struct Dashboard: View {
     @MainActor private func prepareExport() {
         let batch = assets.filter { selected.contains($0.localIdentifier) }
         guard !batch.isEmpty else { return }
-        let choice = mode
+        switch mode {
+        case .flat:
+            groups = [ExportGroup(name: "", items: batch)]
+            confirm = true
+            return
+        case .manual:
+            guard ExportGroup.validName(manualName) else { return }
+            groups = [ExportGroup(name: manualName, items: batch)]
+            confirm = true
+            return
+        case .region:
+            break
+        }
         let km = radius
-        let days = gap
         planning = true
         status = "Export wird vorbereitet …"
         Task {
             let plan = await Task.detached(priority: .userInitiated) {
-                ExportGroup.plan(batch, mode: choice, radius: km, gap: days)
+                ExportGroup.planRegions(batch, radius: km)
             }.value
             groups = plan
             planning = false
             status = "Auswahl bereit"
-            if choice == .flat { confirm = true } else { preview = true }
+            preview = true
         }
     }
 
@@ -320,8 +336,8 @@ struct Dashboard: View {
 
 private enum FolderMode: String, CaseIterable {
     case flat = "Keine"
-    case region = "Region"
-    case trip = "Urlaub"
+    case region = "Automatische Namensvergabe"
+    case manual = "Manuell"
 }
 
 private struct ExportGroup: Identifiable {
@@ -331,7 +347,7 @@ private struct ExportGroup: Identifiable {
     var anchor: CLLocation?
     var namingPoint: CLLocation?
 
-    // Sample across the whole group so a short stop on arrival doesn't name a trip.
+    // Sample across the whole group to find a representative location.
     func representativeLocation() -> CLLocation? {
         let points = items.compactMap { $0.location }.filter {
             CLLocationCoordinate2DIsValid($0.coordinate) && $0.horizontalAccuracy >= 0
@@ -350,18 +366,12 @@ private struct ExportGroup: Identifiable {
                           longitude: (c.longitude * 100).rounded() / 100)
     }
 
-    var valid: Bool {
+    var valid: Bool { Self.validName(name) }
+
+    static func validName(_ name: String) -> Bool {
         !name.isEmpty && name.utf8.count <= 200 && !name.hasPrefix(".") &&
         !name.hasSuffix(".") && name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
         name.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)) == nil
-    }
-
-    var tripPrefix: String {
-        guard let date = items.first?.creationDate else { return "Reise" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
     }
 
     var summary: String {
@@ -372,46 +382,27 @@ private struct ExportGroup: Identifiable {
     }
 
     // Dashboard supplies newest first. Process oldest first for stable region anchors.
-    static func plan(_ batch: [PHAsset], mode: FolderMode, radius: Int, gap: Int) -> [ExportGroup] {
-        if mode == .flat { return [Self(name: "", items: batch)] }
+    static func planRegions(_ batch: [PHAsset], radius: Int) -> [ExportGroup] {
         var groups = [ExportGroup]()
-        var unknown = Self(name: mode == .region ? "Ohne Standort" : "Ohne Aufnahmedatum")
-        let calendar = Calendar.current
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        var previous: Date?
+        var unknown = Self(name: "Ohne Standort")
         for item in batch.reversed() {
             let point = item.location.flatMap { location -> CLLocation? in
                 CLLocationCoordinate2DIsValid(location.coordinate) ? location : nil
             }
-            if mode == .region {
-                guard let point = point else { unknown.items.append(item); continue }
-                var best: Int?
-                var limit = Double(radius) * 1000
-                for index in groups.indices {
-                    guard let anchor = groups[index].anchor else { continue }
-                    let distance = point.distance(from: anchor)
-                    if distance <= limit { best = index; limit = distance }
-                }
-                if let best = best {
-                    groups[best].items.append(item)
-                } else {
-                    let c = point.coordinate
-                    let label = String(format: "Region %.3f, %.3f", c.latitude, c.longitude)
-                    groups.append(Self(name: label, items: [item], anchor: point))
-                }
+            guard let point = point else { unknown.items.append(item); continue }
+            var best: Int?
+            var limit = Double(radius) * 1000
+            for index in groups.indices {
+                guard let anchor = groups[index].anchor else { continue }
+                let distance = point.distance(from: anchor)
+                if distance <= limit { best = index; limit = distance }
+            }
+            if let best = best {
+                groups[best].items.append(item)
             } else {
-                guard let date = item.creationDate else { unknown.items.append(item); continue }
-                let day = calendar.startOfDay(for: date)
-                let days = previous.flatMap { calendar.dateComponents([.day], from: $0, to: day).day }
-                if let last = groups.indices.last, let days = days, days <= gap {
-                    groups[last].items.append(item)
-                    if groups[last].anchor == nil { groups[last].anchor = point }
-                } else {
-                    groups.append(Self(name: formatter.string(from: date) + " Urlaub", items: [item], anchor: point))
-                }
-                previous = day
+                let c = point.coordinate
+                let label = String(format: "Region %.3f, %.3f", c.latitude, c.longitude)
+                groups.append(Self(name: label, items: [item], anchor: point))
             }
         }
         if !unknown.items.isEmpty { groups.append(unknown) }
@@ -440,8 +431,6 @@ private struct ExportGroup: Identifiable {
 
 private struct FolderPreview: View {
     @Binding var groups: [ExportGroup]
-    let mode: FolderMode
-    let automatic: Bool
     let proceed: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var busy = false
@@ -480,8 +469,7 @@ private struct FolderPreview: View {
                     }
                     guard !Task.isCancelled, let index = groups.firstIndex(where: { $0.id == entry.id }),
                           groups[index].name == entry.name else { continue }
-                    let prefix = mode == .trip ? entry.tripPrefix + " Urlaub – " : "Region "
-                    let base = prefix + city
+                    let base = "Region " + city
                     var proposed = base
                     var suffix = 2
                     while groups.contains(where: { $0.id != entry.id && $0.name.caseInsensitiveCompare(proposed) == .orderedSame }) {
@@ -532,7 +520,7 @@ private struct FolderPreview: View {
                     .disabled(busy || groups.isEmpty || !groups.allSatisfy { $0.valid })
             }
         }.padding(20).frame(width: 620, height: 460)
-        .onAppear { if automatic { startLookup(groups) } }
+        .onAppear { startLookup(groups) }
         .onDisappear { lookup?.cancel() }
     }
 }
