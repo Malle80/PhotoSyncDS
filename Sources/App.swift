@@ -58,6 +58,7 @@ private struct CaptureFilter: Equatable {
 }
 
 struct Dashboard: View {
+    @AppStorage("automaticPlaceNames") private var automaticNames = true
     @State private var mode: FolderMode = .flat
     @State private var radius = 30
     @State private var gap = 2
@@ -145,6 +146,10 @@ struct Dashboard: View {
                 }
                 Spacer()
             }.disabled(running)
+            if mode != .flat {
+                Toggle("Ortsnamen automatisch ermitteln (eine gerundete GPS-Position je Gruppe an Apple)", isOn: $automaticNames)
+                    .disabled(running)
+            }
             Divider()
             HStack {
                 VStack(alignment:.leading) {
@@ -169,7 +174,7 @@ struct Dashboard: View {
             if accepted { confirm = true } else { groups = [] }
             accepted = false
         }) {
-            FolderPreview(groups: $groups, mode: mode) {
+            FolderPreview(groups: $groups, mode: mode, automatic: automaticNames) {
                 accepted = true
                 preview = false
             }
@@ -324,6 +329,26 @@ private struct ExportGroup: Identifiable {
     var name: String
     var items: [PHAsset] = []
     var anchor: CLLocation?
+    var namingPoint: CLLocation?
+
+    // Sample across the whole group so a short stop on arrival doesn't name a trip.
+    func representativeLocation() -> CLLocation? {
+        let points = items.compactMap { $0.location }.filter {
+            CLLocationCoordinate2DIsValid($0.coordinate) && $0.horizontalAccuracy >= 0
+        }
+        guard !points.isEmpty else { return nil }
+        let count = min(40, points.count)
+        let sample = (0..<count).map { points[$0 * points.count / count] }
+        var best = sample[0]
+        var highest = 0
+        for candidate in sample {
+            let nearby = sample.filter { candidate.distance(from: $0) <= 5000 }.count
+            if nearby > highest { highest = nearby; best = candidate }
+        }
+        let c = best.coordinate
+        return CLLocation(latitude: (c.latitude * 100).rounded() / 100,
+                          longitude: (c.longitude * 100).rounded() / 100)
+    }
 
     var valid: Bool {
         !name.isEmpty && name.utf8.count <= 200 && !name.hasPrefix(".") &&
@@ -390,6 +415,10 @@ private struct ExportGroup: Identifiable {
             }
         }
         if !unknown.items.isEmpty { groups.append(unknown) }
+        for i in groups.indices {
+            let point = groups[i].representativeLocation()
+            groups[i].namingPoint = point
+        }
         return groups
     }
 
@@ -412,16 +441,72 @@ private struct ExportGroup: Identifiable {
 private struct FolderPreview: View {
     @Binding var groups: [ExportGroup]
     let mode: FolderMode
+    let automatic: Bool
     let proceed: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var lookingUp: UUID?
+    @State private var busy = false
+    @State private var progress = ""
+    @State private var lookup: Task<Void, Never>?
+
+    @MainActor private func startLookup(_ entries: [ExportGroup]) {
+        let pending = entries.filter { $0.namingPoint != nil }
+        guard !busy, !pending.isEmpty else { return }
+        busy = true
+        error = ""
+        lookup = Task { @MainActor in
+            defer { if !Task.isCancelled { busy = false; progress = "" } }
+            var cache = [String: String]()
+            var failures = 0
+            let geocoder = CLGeocoder()
+            for (offset, entry) in pending.enumerated() {
+                guard !Task.isCancelled, let point = entry.namingPoint else { return }
+                progress = "Ortsnamen · \(offset + 1) von \(pending.count)"
+                let key = "\(point.coordinate.latitude),\(point.coordinate.longitude)"
+                do {
+                    let city: String
+                    if let cached = cache[key] {
+                        city = cached
+                    } else {
+                        if offset > 0 { try await Task.sleep(nanoseconds: 1_500_000_000) }
+                        let places = try await geocoder.reverseGeocodeLocation(point, preferredLocale: Locale(identifier: "de_DE"))
+                        guard let place = places.first,
+                              let label = place.locality ?? place.subAdministrativeArea ?? place.administrativeArea ?? place.country
+                        else { throw Problem("Kein Ort") }
+                        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
+                        city = label.components(separatedBy: forbidden).joined(separator: "-")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !city.isEmpty else { throw Problem("Kein Ort") }
+                        cache[key] = city
+                    }
+                    guard !Task.isCancelled, let index = groups.firstIndex(where: { $0.id == entry.id }),
+                          groups[index].name == entry.name else { continue }
+                    let prefix = mode == .trip ? entry.tripPrefix + " Urlaub – " : "Region "
+                    let base = prefix + city
+                    var proposed = base
+                    var suffix = 2
+                    while groups.contains(where: { $0.id != entry.id && $0.name.caseInsensitiveCompare(proposed) == .orderedSame }) {
+                        proposed = base + " (\(suffix))"
+                        suffix += 1
+                    }
+                    var updated = entry
+                    updated.name = proposed
+                    guard updated.valid else { throw Problem("Ungültiger Ortsname") }
+                    groups[index] = updated
+                } catch {
+                    if Task.isCancelled { return }
+                    failures += 1
+                    error = "Ortsabfrage fehlgeschlagen (\(failures)). Bisherige Namen bleiben erhalten."
+                }
+            }
+        }
+    }
     @State private var error = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Unterordner prüfen").font(.title2.bold())
             Text("Namen direkt bearbeiten. Gleiche Namen legen Gruppen zusammen. Neue Namen können bei erneutem Export Kopien erzeugen.")
-            Text("„Ortsname“ sendet die erste verfügbare GPS-Position der Gruppe an Apple.").foregroundStyle(.secondary)
+            Text("„Ortsname“ fragt bei Apple den Ort mit den meisten Aufnahmen im 5-km-Umkreis ab (Stichprobe).").foregroundStyle(.secondary)
             List($groups) { $group in
                 HStack {
                     VStack(alignment: .leading) {
@@ -429,39 +514,25 @@ private struct FolderPreview: View {
                         Text(group.summary).font(.caption)
                         if !group.valid { Text("Ungültiger Ordnername").foregroundStyle(.red) }
                     }
-                    if let anchor = group.anchor {
-                        Button("Ortsname") {
-                            let id = group.id
-                            lookingUp = group.id
-                            error = ""
-                            Task { @MainActor in
-                                defer { lookingUp = nil }
-                                do {
-                                    let places = try await CLGeocoder().reverseGeocodeLocation(anchor)
-                                    guard let place = places.first,
-                                          let city = place.locality ?? place.subAdministrativeArea ?? place.administrativeArea
-                                    else { throw Problem("Kein Ortsname gefunden") }
-                                    guard let index = groups.firstIndex(where: { $0.id == id }) else { return }
-                                    var entry = groups[index]
-                                    let prefix = mode == .trip ? entry.tripPrefix + " Urlaub – " : "Region "
-                                    entry.name = prefix + city
-                                    groups[index] = entry
-                                } catch {
-                                    self.error = "Ort nicht verfügbar. Bitte den Namen selbst eintragen."
-                                }
-                            }
-                        }.buttonStyle(.bordered)
+                    if group.namingPoint != nil {
+                        Button("Ortsname") { startLookup([group]) }.buttonStyle(.bordered)
                     }
                 }.padding(.vertical, 4)
-            }.disabled(lookingUp != nil)
+            }.disabled(busy)
             if !error.isEmpty { Text(error).foregroundStyle(.orange) }
             HStack {
-                if lookingUp != nil { ProgressView().controlSize(.small) }
+                if busy {
+                    ProgressView().controlSize(.small)
+                    Text(progress)
+                    Button("Stoppen") { lookup?.cancel(); busy = false }
+                }
                 Spacer()
-                Button("Abbrechen") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Abbrechen") { lookup?.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Weiter …") { proceed() }.keyboardShortcut(.defaultAction)
-                    .disabled(lookingUp != nil || groups.isEmpty || !groups.allSatisfy { $0.valid })
+                    .disabled(busy || groups.isEmpty || !groups.allSatisfy { $0.valid })
             }
         }.padding(20).frame(width: 620, height: 460)
+        .onAppear { if automatic { startLookup(groups) } }
+        .onDisappear { lookup?.cancel() }
     }
 }
