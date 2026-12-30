@@ -46,10 +46,9 @@ actor Archive {
         return Data(hash.finalize()).base64EncodedString()
     }
 
-    // Only set timestamps on files created by this export.
-    private func applyDates(_ files: [URL], captured: Date?, edited: Date?) -> String {
+    // Apply capture time to new files and verified byte-identical exports.
+    private func applyDates(_ files: [URL], captured: Date?) -> String {
         guard let captured = captured else { return " · Aufnahmedatum fehlt" }
-        let modified = edited ?? captured
         var warnings = [String]()
         for file in files {
             do {
@@ -62,18 +61,18 @@ actor Archive {
                     return abs(date.timeIntervalSince(expected)) < 1
                 }
                 let needsCreation = !matches(info[.creationDate], captured)
-                let needsModification = !matches(info[.modificationDate], modified)
+                let needsModification = !matches(info[.modificationDate], captured)
                 if !needsCreation && !needsModification { continue }
                 // Some SMB volumes allow mtime but don't support setting birth time.
                 if needsCreation {
                     try? fm.setAttributes([.creationDate: captured], ofItemAtPath: file.path)
                 }
-                try? fm.setAttributes([.modificationDate: modified], ofItemAtPath: file.path)
+                try? fm.setAttributes([.modificationDate: captured], ofItemAtPath: file.path)
                 let actual = try fm.attributesOfItem(atPath: file.path)
                 if !matches(actual[.creationDate], captured) {
                     warnings.append(file.lastPathComponent + " Erstelldatum abweichend")
                 }
-                if !matches(actual[.modificationDate], modified) {
+                if !matches(actual[.modificationDate], captured) {
                     warnings.append(file.lastPathComponent + " Änderungsdatum abweichend")
                 }
             } catch {
@@ -85,8 +84,6 @@ actor Archive {
 
     func save(_ asset: PHAsset) async throws -> (message: String, dateWarning: Bool) {
         let resources = PHAssetResource.assetResources(for: asset)
-        let adjusted = resources.contains { $0.type == .adjustmentData }
-        let edited = adjusted ? asset.modificationDate : nil
         let video = asset.mediaType == .video
         let live = resources.first { $0.type == .fullSizePairedVideo } ?? resources.first { $0.type == .pairedVideo }
         let paired = !video && (live != nil || asset.mediaSubtypes.contains(.photoLive))
@@ -117,6 +114,11 @@ actor Archive {
         func target(_ stem: String, _ ext: String) -> URL {
             folder.appendingPathComponent(stem + "." + ext)
         }
+        func identical(_ stem: String) -> (message: String, dateWarning: Bool) {
+            let files = extensions.map { target(stem, $0) }
+            let warning = applyDates(files, captured: asset.creationDate)
+            return ("Identisch · " + stem + warning, !warning.isEmpty)
+        }
         func matches(_ stem: String, _ expected: [String:String]) throws -> Bool {
             guard Set(expected.keys) == Set(extensions), !stem.isEmpty,
                   (stem as NSString).lastPathComponent == stem else { return false }
@@ -132,7 +134,7 @@ actor Archive {
         }
         if let old = old, asset.modificationDate != nil, old.modified == asset.modificationDate,
            try matches(old.stem, old.hashes) {
-            return ("Identisch · " + old.stem, false)
+            return identical(old.stem)
         }
 
         // Encode locally. Existing destination files are never opened for writing.
@@ -157,14 +159,14 @@ actor Archive {
         // Check the previous export first, including numbered versions.
         if let old = old, try matches(old.stem, hashes) {
             try remember(old.stem)
-            return ("Identisch · " + old.stem, false)
+            return identical(old.stem)
         }
         // A missing lower suffix must not hide an identical higher version.
         for n in existingNumbers(name) {
             let previous = name + "_" + String(n)
             if try matches(previous, hashes) {
                 try remember(previous)
-                return ("Identisch · " + previous, false)
+                return identical(previous)
             }
         }
         var number = 0
@@ -177,7 +179,7 @@ actor Archive {
             if occupied {
                 if try matches(stem, hashes) {
                     try remember(stem)
-                    return ("Identisch · " + stem, false)
+                    return identical(stem)
                 }
                 number += 1
                 continue
@@ -216,7 +218,7 @@ actor Archive {
                 throw error
             }
             if number > 0 { numbered?[name, default: []].insert(number) }
-            let warning = applyDates(created.map { $0.url }, captured: asset.creationDate, edited: edited)
+            let warning = applyDates(created.map { $0.url }, captured: asset.creationDate)
             try remember(stem)
             let note = paired ? (live?.type == .pairedVideo ? " · Original-MOV" : " · bearbeitete MOV") : ""
             return ("Gesichert · " + stem + note + warning, !warning.isEmpty)
