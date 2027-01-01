@@ -600,6 +600,7 @@ struct Dashboard: View {
         total = plan.reduce(0) { $0 + $1.items.count }
         var errors = 0
         var dateWarnings = 0
+        var archives = [Archive]()
         for group in plan {
             if usingStation && (disk == nil || station.mount() != disk) { status = "Synology getrennt"; return }
             if stop { break }
@@ -614,6 +615,7 @@ struct Dashboard: View {
                     root = folder
                 }
                 archive = Archive(try group.destination(in: root))
+                archives.append(archive)
                 if let key = group.stationKey { UserDefaults.standard.set(group.name, forKey: key) }
             } catch {
                 errors += group.items.count
@@ -640,6 +642,21 @@ struct Dashboard: View {
                 }
                 log = String(log.prefix(18000))
                 done += 1
+            }
+        }
+        if !archives.isEmpty {
+            status = "Prüfe Erstell- und Änderungsdatum …"
+            if usingStation { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+            for archive in archives {
+                if usingStation && (disk == nil || station.mount() != disk) {
+                    status = "Synology getrennt · Datumsprüfung unvollständig"
+                    return
+                }
+                let warnings = await archive.verifyDates()
+                dateWarnings += warnings.count
+                if !warnings.isEmpty {
+                    log = String((warnings.joined(separator: "\n") + "\n" + log).prefix(18000))
+                }
             }
         }
         status = "\(done) von \(total) geprüft · \(errors) Fehler"
