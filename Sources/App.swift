@@ -186,6 +186,10 @@ struct Dashboard: View {
     @State private var authorized = false
     @State private var confirm = false
 
+    private var selectedAlbum: PHAssetCollection? {
+        catalog.albums.first { $0.localIdentifier == album }
+    }
+
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
             HStack {
@@ -230,6 +234,9 @@ struct Dashboard: View {
             Divider()
             HStack {
                 VStack(alignment:.leading) {
+                    if mode == .albumName && !running && selectedAlbum == nil {
+                        Text("Für „Albumname“ bitte ein Album auswählen.").foregroundStyle(.secondary)
+                    }
                     Text(status).bold()
                     Text("\(selected.count) von \(assets.count) ausgewählt").foregroundStyle(.secondary)
                 }
@@ -237,8 +244,10 @@ struct Dashboard: View {
                 if running {
                     Button("Nach dieser Aufnahme stoppen") { stop = true }.disabled(stop)
                 } else {
-                    Button(mode == .region ? "Ordner prüfen …" : "Exportieren") { prepareExport() }.buttonStyle(.borderedProminent)
-                        .disabled(folder == nil || selected.isEmpty || (mode == .manual && !ExportGroup.validName(manualName)))
+                    Button((mode == .region || mode == .albumName) ? "Ordner prüfen …" : "Exportieren") { prepareExport() }.buttonStyle(.borderedProminent)
+                        .disabled(folder == nil || selected.isEmpty ||
+                                  (mode == .albumName && selectedAlbum == nil) ||
+                                  (mode == .manual && !ExportGroup.validName(manualName)))
                 }
             }
             if running { ProgressView(value:Double(done),total:Double(max(total,1))) }
@@ -266,7 +275,7 @@ struct Dashboard: View {
             if accepted { confirm = true } else { groups = [] }
             accepted = false
         }) {
-            FolderPreview(groups: $groups, lodging: station.lodging) {
+            FolderPreview(groups: $groups, lodging: station.lodging, usesAlbumName: mode == .albumName) {
                 accepted = true
                 preview = false
             }
@@ -277,6 +286,9 @@ struct Dashboard: View {
         } message: {
             if usingStation {
                 Text("Ziel: \(station.share)/\(exportYear) · \(selected.count) Aufnahmen")
+            }
+            if mode == .albumName, let name = groups.first?.name {
+                Text("Unterordner: \(name)")
             }
             Text("Identische Dateien werden übersprungen. Bei Namenskonflikten wird die neue Datei nummeriert. Fehlt die bearbeitete Live-MOV, wird die Original-MOV verwendet. Standortdaten können enthalten sein.")
         }
@@ -499,7 +511,7 @@ struct Dashboard: View {
         guard authorized else { return }
         if album == "*" {
             result = PHAsset.fetchAssets(with: options)
-        } else if let item = catalog.albums.first(where: { $0.localIdentifier == album }) {
+        } else if let item = selectedAlbum {
             result = PHAsset.fetchAssets(in: item, options: options)
         } else {
             albumAssets = []
@@ -551,6 +563,13 @@ struct Dashboard: View {
             guard ExportGroup.validName(manualName) else { return }
             groups = [ExportGroup(name: manualName, items: batch)]
             confirm = true
+            return
+        case .albumName:
+            guard let source = selectedAlbum else { return }
+            var group = ExportGroup(name: "", items: batch)
+            group.name = group.albumFolderName(source.localizedTitle ?? "")
+            groups = [group]
+            preview = true
             return
         case .region:
             break
@@ -632,6 +651,7 @@ private enum FolderMode: String, CaseIterable {
     case flat = "Keine"
     case region = "Automatische Namensvergabe"
     case manual = "Manuell"
+    case albumName = "Albumname"
 }
 
 private struct ExportGroup: Identifiable {
@@ -669,7 +689,21 @@ private struct ExportGroup: Identifiable {
     static func validName(_ name: String) -> Bool {
         !name.isEmpty && name.utf8.count <= 200 && !name.hasPrefix(".") &&
         !name.hasSuffix(".") && name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
-        name.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)) == nil
+        name.rangeOfCharacter(from: invalidCharacters) == nil
+    }
+
+    private static let invalidCharacters = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
+
+    func albumFolderName(_ title: String) -> String {
+        let cleaned = title.components(separatedBy: Self.invalidCharacters)
+            .joined(separator: "-")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        let base = cleaned.isEmpty ? "Album" : cleaned
+        // Preserve an existing ISO date in the Photos album title.
+        let dated = base.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}($|[ _-])"#, options: .regularExpression) != nil
+        var suggestion = dated ? base : datePrefix + base
+        while suggestion.utf8.count > 200 { suggestion.removeLast() }
+        return suggestion.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
     }
 
     var datePrefix: String {
@@ -804,6 +838,7 @@ private struct ExportGroup: Identifiable {
 private struct FolderPreview: View {
     @Binding var groups: [ExportGroup]
     let lodging: Bool
+    let usesAlbumName: Bool
     let proceed: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var busy = false
@@ -858,8 +893,13 @@ private struct FolderPreview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Unterordner prüfen").font(.title2.bold())
-            Text("Namen direkt bearbeiten. Gleiche Namen legen Gruppen zusammen. Neue Namen können bei erneutem Export Kopien erzeugen.")
-            Text("Das Datum entspricht der ersten Aufnahme der Gruppe. Ortsnamen sind Vorschläge von Apple Karten.").foregroundStyle(.secondary)
+            if usesAlbumName {
+                Text("Alle ausgewählten Aufnahmen kommen in diesen Ordner. Du kannst den Namen hier ändern.")
+                Text("Ein vorhandenes Datum am Anfang des Albumnamens bleibt erhalten. Sonst wird das früheste ausgewählte Aufnahmedatum ergänzt.").foregroundStyle(.secondary)
+            } else {
+                Text("Namen direkt bearbeiten. Gleiche Namen legen Gruppen zusammen. Neue Namen können bei erneutem Export Kopien erzeugen.")
+                Text("Das Datum entspricht der ersten Aufnahme der Gruppe. Ortsnamen sind Vorschläge von Apple Karten.").foregroundStyle(.secondary)
+            }
             List($groups) { $group in
                 HStack {
                     VStack(alignment: .leading) {
@@ -889,7 +929,7 @@ private struct FolderPreview: View {
                     .disabled(busy || groups.isEmpty || !groups.allSatisfy { $0.valid })
             }
         }.padding(20).frame(width: 620, height: 460)
-        .onAppear { startLookup(groups) }
+        .onAppear { if !usesAlbumName { startLookup(groups) } }
         .onDisappear { lookup?.cancel() }
     }
 }
@@ -1033,7 +1073,9 @@ private struct ExportSettings: View {
             Picker("Unterordner", selection: $mode) {
                 ForEach(FolderMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
-            if mode == .manual {
+            if mode == .albumName {
+                Text("Ein Ordner pro Auswahl mit Datum und Albumname, z. B. 2025-01-25 SKV Jahresfeier. Vor dem Export kannst du den Namen ändern.").font(.caption)
+            } else if mode == .manual {
                 TextField("Ordnername", text: $manualName)
                 if !ExportGroup.validName(manualName) {
                     Text("Bitte einen einzelnen gültigen Ordnernamen eingeben.").foregroundStyle(.red)
