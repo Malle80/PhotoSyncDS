@@ -59,6 +59,101 @@ private struct CaptureFilter: Equatable {
     }
 }
 
+private struct AlbumCatalog {
+    struct Folder: Identifiable {
+        let id: String
+        let path: String
+    }
+
+    var albums: [PHAssetCollection] = []
+    var folders: [Folder] = []
+    var parent: [String: String] = [:]
+    var paths: [String: String] = [:]
+
+    static func fetch() -> AlbumCatalog {
+        var catalog = AlbumCatalog()
+        func visit(_ items: PHFetchResult<PHCollection>, parentID: String, path: String) {
+            for index in 0..<items.count {
+                let item = items.object(at: index)
+                let id = item.localIdentifier
+                if let folder = item as? PHCollectionList {
+                    guard catalog.paths[id] == nil else { continue }
+                    let name = folder.localizedTitle ?? "Ordner"
+                    let fullPath = path.isEmpty ? name : path + " › " + name
+                    catalog.paths[id] = fullPath
+                    catalog.folders.append(Folder(id: id, path: fullPath))
+                    visit(PHCollection.fetchCollections(in: folder, options: nil),
+                          parentID: id, path: fullPath)
+                } else if item is PHAssetCollection {
+                    catalog.parent[id] = parentID
+                }
+            }
+        }
+        visit(PHCollection.fetchTopLevelUserCollections(with: nil), parentID: "", path: "")
+        let result = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+        catalog.albums = result.objects(at: IndexSet(integersIn: 0..<result.count)).sorted {
+            let order = ($0.localizedTitle ?? "Album").localizedStandardCompare($1.localizedTitle ?? "Album")
+            return order == .orderedSame ? $0.localIdentifier < $1.localIdentifier : order == .orderedAscending
+        }
+        catalog.folders.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        return catalog
+    }
+}
+
+private struct AlbumPicker: View {
+    let catalog: AlbumCatalog
+    @Binding var selection: String
+    var sync = false
+    @State private var chosenFolder: String?
+
+    // "*" includes every folder. An empty folder ID means top-level albums.
+    private var scope: String {
+        if let id = chosenFolder, id == "*" || id.isEmpty || catalog.paths[id] != nil {
+            if selection.isEmpty || id == "*" || (catalog.parent[selection] ?? "") == id { return id }
+        }
+        return sync ? (catalog.parent[selection] ?? "*") : "*"
+    }
+
+    private var choices: [PHAssetCollection] {
+        let id = scope
+        return catalog.albums.filter { id == "*" || (catalog.parent[$0.localIdentifier] ?? "") == id }
+    }
+
+    var body: some View {
+        if !catalog.folders.isEmpty {
+            Picker("Ordner", selection: Binding(get: { scope }, set: { id in
+                guard id != scope else { return }
+                chosenFolder = id
+                selection = ""
+            })) {
+                Text("Alle Ordner").tag("*")
+                Text("Ohne Ordner").tag("")
+                ForEach(catalog.folders) { folder in
+                    Text(folder.path).tag(folder.id)
+                }
+            }.pickerStyle(.menu)
+        }
+        let visible = choices
+        Picker(sync ? "Quelle" : "Album", selection: $selection) {
+            if sync || scope != "*" || selection.isEmpty {
+                Text(visible.isEmpty ? "Keine Alben" : "Album auswählen").tag("")
+            }
+            if scope == "*" {
+                Text(sync ? "Gesamte Fotomediathek" : "Alle Aufnahmen").tag("*")
+            }
+            if sync && !selection.isEmpty && selection != "*" && !visible.contains(where: { $0.localIdentifier == selection }) {
+                Text("Album nicht verfügbar").tag(selection)
+            }
+            ForEach(visible, id: \.localIdentifier) { item in
+                let title = item.localizedTitle ?? "Album"
+                let path = catalog.paths[catalog.parent[item.localIdentifier] ?? ""]
+                Text(scope == "*" ? title + (path.map { "  ·  " + $0 } ?? "") : title)
+                    .tag(item.localIdentifier)
+            }
+        }.pickerStyle(.menu)
+    }
+}
+
 struct Dashboard: View {
     @State private var manualName = ""
     @State private var mode: FolderMode = .flat
@@ -69,8 +164,8 @@ struct Dashboard: View {
     @State private var filter = CaptureFilter()
     @State private var albumAssets = [PHAsset]()
     @State private var years = [Int]()
-    @State private var albums = [PHAssetCollection]()
-    @State private var album = ""
+    @State private var catalog = AlbumCatalog()
+    @State private var album = "*"
     @State private var assets = [PHAsset]()
     @State private var selected = Set<String>()
     @State private var station = Station.read()
@@ -105,15 +200,11 @@ struct Dashboard: View {
                 }.disabled(running)
             }
             HStack {
-                Picker("Album", selection:$album) {
-                    Text("Alle Aufnahmen").tag("")
-                    ForEach(albums,id: \.localIdentifier) { item in
-                        Text(item.localizedTitle ?? "Album").tag(item.localIdentifier)
-                    }
-                }.onChange(of:album) { _,_ in reload() }
+                AlbumPicker(catalog: catalog, selection: $album)
                 Button("Alle auswählen") { selected = Set(assets.map(\.localIdentifier)) }
                 Button("Keine") { selected.removeAll() }
             }.disabled(running || !authorized)
+            .onChange(of: album) { _,_ in reload() }
             dateControls
                 .disabled(running || !authorized)
                 .onChange(of: filter) { _, _ in applyFilter() }
@@ -231,7 +322,7 @@ struct Dashboard: View {
         controller.closed = { settingsWindow = nil }
         let editor = ExportSettings(config: station, year: exportYear, mode: mode,
             manualName: manualName, useNAS: station.prefersNAS, localPath: station.localPath ?? "",
-            albums: albums, years: choices) { [weak controller] value, year, open in
+            catalog: catalog, years: choices) { [weak controller] value, year, open in
                 controller?.close()
                 guard let value = value else { return }
                 let reset = station.address != value.address || station.prefersNAS != value.prefersNAS
@@ -386,13 +477,16 @@ struct Dashboard: View {
         let access = await PHPhotoLibrary.requestAuthorization(for:.readWrite)
         authorized = access == .authorized || access == .limited
         guard authorized else {
+            catalog = AlbumCatalog()
+            album = ""
             albumAssets = []; assets = []; selected.removeAll()
             status = "Zugriff unter Systemeinstellungen › Datenschutz & Sicherheit › Fotos erlauben"
             return
         }
-        let result = PHAssetCollection.fetchAssetCollections(with:.album,subtype:.any,options:nil)
-        albums = result.objects(at:IndexSet(integersIn:0..<result.count))
-        if !albums.contains(where: { $0.localIdentifier == album }) { album = "" }
+        catalog = AlbumCatalog.fetch()
+        if album != "*" && !catalog.albums.contains(where: { $0.localIdentifier == album }) {
+            album = ""
+        }
         reload()
         refreshBadges()
     }
@@ -402,9 +496,18 @@ struct Dashboard: View {
         options.sortDescriptors = [NSSortDescriptor(key:"creationDate",ascending:false)]
         options.predicate = NSPredicate(format:"mediaType == %d OR mediaType == %d",PHAssetMediaType.image.rawValue,PHAssetMediaType.video.rawValue)
         let result: PHFetchResult<PHAsset>
-        if let item = albums.first(where: { $0.localIdentifier == album }) {
-            result = PHAsset.fetchAssets(in:item,options:options)
-        } else { result = PHAsset.fetchAssets(with:options) }
+        guard authorized else { return }
+        if album == "*" {
+            result = PHAsset.fetchAssets(with: options)
+        } else if let item = catalog.albums.first(where: { $0.localIdentifier == album }) {
+            result = PHAsset.fetchAssets(in: item, options: options)
+        } else {
+            albumAssets = []
+            assets = []
+            selected.removeAll()
+            status = "Bitte ein Album auswählen"
+            return
+        }
         albumAssets = result.objects(at:IndexSet(integersIn:0..<result.count))
         let calendar = Calendar.current
         let current = calendar.component(.year, from: Date())
@@ -876,7 +979,7 @@ private struct ExportSettings: View {
     @State var manualName: String
     @State var useNAS: Bool
     @State var localPath: String
-    let albums: [PHAssetCollection]
+    let catalog: AlbumCatalog
     let years: [Int]
     let finish: (Station?, String, Bool) -> Void
 
@@ -950,13 +1053,7 @@ private struct ExportSettings: View {
         Section("Synology · Auto-Sync") {
             Toggle("Beim Verbinden automatisch sichern", isOn: $config.enabled)
             if config.enabled {
-                Picker("Quelle", selection: $config.source) {
-                    Text("Bitte auswählen").tag("")
-                    Text("Gesamte Fotomediathek").tag("*")
-                    ForEach(albums, id: \.localIdentifier) { album in
-                        Text(album.localizedTitle ?? "Album").tag(album.localIdentifier)
-                    }
-                }
+                AlbumPicker(catalog: catalog, selection: $config.source, sync: true)
                 Toggle("Unterordner automatisch nach Ort benennen", isOn: $config.regions)
                 Text("Alle Aufnahmen der Quelle nach Aufnahmejahr sichern, unabhängig von Auswahl und Filter.").font(.caption)
             }
