@@ -46,40 +46,88 @@ actor Archive {
         return Data(hash.finalize()).base64EncodedString()
     }
 
-    // Apply capture time to new files and verified byte-identical exports.
-    private func applyDates(_ files: [URL], captured: Date?) -> String {
-        guard let captured = captured else { return " · Aufnahmedatum fehlt" }
-        var warnings = [String]()
+    private struct DateCheck {
+        let file: URL
+        let captured: Date
+        let hash: String
+        let firstError: String?
+    }
+    private var checks = [URL: DateCheck]()
+
+    private func differences(_ url: URL, _ date: Date) throws -> [FileAttributeKey] {
+        let values = try fm.attributesOfItem(atPath: url.path)
+        guard (values[.type] as? FileAttributeType) == .typeRegular else {
+            throw Problem("Keine reguläre Datei")
+        }
+        let keys: [FileAttributeKey] = [.creationDate, .modificationDate]
+        return keys.filter { key in
+            guard let actual = values[key] as? Date else { return true }
+            return abs(actual.timeIntervalSince(date)) >= 1
+        }
+    }
+
+    private func describe(_ error: Error) -> String {
+        let e = error as NSError
+        return "\(e.localizedDescription) (\(e.domain) \(e.code))"
+    }
+
+    // Only schedule new files and exports already verified by content.
+    private func applyDates(_ files: [URL], captured: Date?, hashes: [String:String]) -> String {
+        guard let captured = captured else { return " · Aufnahmedatum fehlt in Fotos" }
         for file in files {
+            guard let hash = hashes[file.pathExtension] else { continue }
+            var issue: String?
             do {
-                let info = try fm.attributesOfItem(atPath: file.path)
-                guard (info[.type] as? FileAttributeType) == .typeRegular else {
-                    throw Problem("Keine reguläre Datei")
-                }
-                func matches(_ value: Any?, _ expected: Date) -> Bool {
-                    guard let date = value as? Date else { return false }
-                    return abs(date.timeIntervalSince(expected)) < 1
-                }
-                let needsCreation = !matches(info[.creationDate], captured)
-                let needsModification = !matches(info[.modificationDate], captured)
-                if !needsCreation && !needsModification { continue }
-                // Some SMB volumes allow mtime but don't support setting birth time.
-                if needsCreation {
-                    try? fm.setAttributes([.creationDate: captured], ofItemAtPath: file.path)
-                }
-                try? fm.setAttributes([.modificationDate: captured], ofItemAtPath: file.path)
-                let actual = try fm.attributesOfItem(atPath: file.path)
-                if !matches(actual[.creationDate], captured) {
-                    warnings.append(file.lastPathComponent + " Erstelldatum abweichend")
-                }
-                if !matches(actual[.modificationDate], captured) {
-                    warnings.append(file.lastPathComponent + " Änderungsdatum abweichend")
+                let pending = try differences(file, captured)
+                if !pending.isEmpty {
+                    var url = file
+                    var values = URLResourceValues()
+                    values.creationDate = captured
+                    values.contentModificationDate = captured
+                    try url.setResourceValues(values)
                 }
             } catch {
-                warnings.append(file.lastPathComponent + " " + error.localizedDescription)
+                issue = describe(error)
             }
+            checks[file] = DateCheck(file: file, captured: captured, hash: hash, firstError: issue)
         }
-        return warnings.isEmpty ? "" : " · Warnung · " + warnings.joined(separator: ", ")
+        return ""
+    }
+
+    // Check again after the export batch. Retry the fields independently so that
+    // an unsupported creation date cannot prevent setting the modification date.
+    func verifyDates() -> [String] {
+        var warnings = [String]()
+        for check in checks.values {
+            let file = check.file
+            let date = check.captured
+            var details = [String]()
+            if let error = check.firstError { details.append("Erster Versuch: " + error) }
+            do {
+                let missing = try differences(file, date)
+                guard !missing.isEmpty else { continue }
+                guard try digest(file) == check.hash else {
+                    throw Problem("Datei inzwischen geändert, Datum nicht erneut gesetzt")
+                }
+                for key in missing {
+                    do {
+                        try fm.setAttributes([key: date], ofItemAtPath: file.path)
+                    } catch {
+                        details.append(key.rawValue + ": " + describe(error))
+                    }
+                }
+                let remaining = try differences(file, date)
+                guard !remaining.isEmpty else { continue }
+                let fields = remaining.map { $0 == .creationDate ? "Erstelldatum" : "Änderungsdatum" }
+                details.append(fields.joined(separator: " und ") + " abweichend, erwartet " +
+                    date.formatted(date: .numeric, time: .standard))
+            } catch {
+                details.append(describe(error))
+            }
+            warnings.append("Datum · " + file.lastPathComponent + " · " + details.joined(separator: " · "))
+        }
+        checks.removeAll()
+        return warnings
     }
 
     func save(_ asset: PHAsset) async throws -> (message: String, dateWarning: Bool) {
@@ -114,9 +162,9 @@ actor Archive {
         func target(_ stem: String, _ ext: String) -> URL {
             folder.appendingPathComponent(stem + "." + ext)
         }
-        func identical(_ stem: String) -> (message: String, dateWarning: Bool) {
+        func identical(_ stem: String, _ expected: [String:String]) -> (message: String, dateWarning: Bool) {
             let files = extensions.map { target(stem, $0) }
-            let warning = applyDates(files, captured: asset.creationDate)
+            let warning = applyDates(files, captured: asset.creationDate, hashes: expected)
             return ("Identisch · " + stem + warning, !warning.isEmpty)
         }
         func matches(_ stem: String, _ expected: [String:String]) throws -> Bool {
@@ -134,7 +182,7 @@ actor Archive {
         }
         if let old = old, asset.modificationDate != nil, old.modified == asset.modificationDate,
            try matches(old.stem, old.hashes) {
-            return identical(old.stem)
+            return identical(old.stem, old.hashes)
         }
 
         // Encode locally. Existing destination files are never opened for writing.
@@ -159,14 +207,14 @@ actor Archive {
         // Check the previous export first, including numbered versions.
         if let old = old, try matches(old.stem, hashes) {
             try remember(old.stem)
-            return identical(old.stem)
+            return identical(old.stem, hashes)
         }
         // A missing lower suffix must not hide an identical higher version.
         for n in existingNumbers(name) {
             let previous = name + "_" + String(n)
             if try matches(previous, hashes) {
                 try remember(previous)
-                return identical(previous)
+                return identical(previous, hashes)
             }
         }
         var number = 0
@@ -179,7 +227,7 @@ actor Archive {
             if occupied {
                 if try matches(stem, hashes) {
                     try remember(stem)
-                    return identical(stem)
+                    return identical(stem, hashes)
                 }
                 number += 1
                 continue
@@ -218,7 +266,7 @@ actor Archive {
                 throw error
             }
             if number > 0 { numbered?[name, default: []].insert(number) }
-            let warning = applyDates(created.map { $0.url }, captured: asset.creationDate)
+            let warning = applyDates(created.map { $0.url }, captured: asset.creationDate, hashes: hashes)
             try remember(stem)
             let note = paired ? (live?.type == .pairedVideo ? " · Original-MOV" : " · bearbeitete MOV") : ""
             return ("Gesichert · " + stem + note + warning, !warning.isEmpty)
